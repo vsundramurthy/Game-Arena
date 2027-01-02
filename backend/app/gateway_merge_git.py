@@ -21,6 +21,9 @@ _ACTOR = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HOLDS = {"hold", "do-not-merge", "wip", "conflict:main"}
 _DRIVER = re.compile(r"\bdriven by [\w-]+\(([\w-]+)\)", re.ASCII | re.I)
 
+# GitHub can move a review's commit_id to a newer head; the App's first line names the reviewed one.
+_REVIEWED_HEAD = re.compile(r"[^\n]*\bhead: ([0-9a-f]{40})\b", re.ASCII | re.I)
+
 
 def _check(ok, message="Incomplete GitHub evidence."):
     if not ok:
@@ -127,10 +130,11 @@ async def _approval(binding, count, fixer):
             continue
         _check(entry["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"))
         login = entry["user"]["login"].casefold()
-        # Exclude self-approvals before ordering so they cannot clear a change request.
+        # Exclude self-approvals and approvals of another head before ordering so they cannot clear a change request.
         if login == _MERGE_APP and entry["state"] == "APPROVED":
-            driver = _DRIVER.search(entry["body"].casefold())
-            if (not driver or driver[1] == fixer or
+            text = (entry["body"] or "").casefold()
+            driver, reviewed = _DRIVER.search(text), _REVIEWED_HEAD.match(text)
+            if (not driver or not reviewed or reviewed[1] != binding["head_sha"] or driver[1] == fixer or
                     (author == owner == "vsundramurthy" and driver[1] == binding["owner_actor"])):
                 continue
         prev = latest.get(login)

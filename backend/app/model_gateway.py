@@ -5,10 +5,13 @@ from collections import Counter, defaultdict
 from contextlib import aclosing, asynccontextmanager
 import json
 from hmac import compare_digest
+import os
 from pathlib import Path
 import secrets
 import time
 
+from app.gateway_docker_health import DockerHealth
+from app.gateway_github_quota import GitHubQuota
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
@@ -62,13 +65,39 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
     usage = defaultdict(lambda: {"requests": 0, "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0})
     slots = asyncio.Semaphore(4)
     router = Router(state_path)
+    docker_health = DockerHealth()
+    github_quota = GitHubQuota()
+
+    async def sample_while_active():
+        while True:
+            if router.agents.active or getattr(router.agents, "enabled", None):
+                docker_health.snapshot()
+            await asyncio.sleep(60)
 
     @asynccontextmanager
     async def lifespan(_app):
+        sampling = asyncio.create_task(sample_while_active())
         task = asyncio.create_task(router.store.serve(lambda job: router.scheduled(job, prepare_chat)))
+        bridge = None
+        if os.getenv("GAME_ARENA_SHADOW_BRIDGE") == "1":
+            from app.gateway_shadow_worker import serve_shadow_bridge
+
+            async def prepare_shadow(model, prompt):
+                return await prepare_chat(chat_body(json.dumps({
+                    "model": model, "stream": True,
+                    "messages": [{"role": "user", "content": prompt}],
+                })))
+
+            bridge = asyncio.create_task(serve_shadow_bridge(router, prepare_shadow))
         try:
             yield
         finally:
+            if bridge is not None:
+                bridge.cancel()
+                await asyncio.gather(bridge, return_exceptions=True)
+            sampling.cancel()
+            await asyncio.gather(sampling, return_exceptions=True)
+            await docker_health.close()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
@@ -153,6 +182,16 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
             raise HTTPException(404)
         return FileResponse(ASSETS / name)
 
+    @app.post("/local/github-quota")
+    async def local_github_quota(request: Request):
+        browser_request(request)
+        return await github_quota.snapshot()
+
+    @app.post("/local/docker-health")
+    async def local_docker_health(request: Request):
+        browser_request(request)
+        return docker_health.snapshot()
+
     @app.get("/local/session")
     async def session():
         account = auth.account
@@ -210,7 +249,7 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
             try:
                 ids = list(await available(await auth.access_token()))
             except (GatewayAuthError, GatewayInferenceError):
-                if allowed is None or not profiles.keys().intersection(allowed):
+                if allowed is None or not set(profiles).intersection(allowed):
                     raise
         if allowed is None:
             return [m for m in ids if m not in profiles]

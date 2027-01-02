@@ -11,9 +11,11 @@ try {
   for (const width of [1280,390,844]) {
     const page = await browser.newPage({viewport:{width,height:width === 844 ? 390 : 844},hasTouch:width < 1000});
     const errors = [];
+    let registrations = 0;
     const counts = {input_tokens:1800,output_tokens:250,cached_input_tokens:300};
     const totals = {session:counts,today:counts,week:counts,lifetime:counts};
     let probes = 0;
+    const docker = width === 1280 ? "healthy" : width === 390 ? "warning" : "unavailable";
     const installed = ["local:v1"];
     const remoteId = "ollama-abcd1234abcd";
     const remoteModels = ["local:v1"];
@@ -39,6 +41,15 @@ try {
       if (url.pathname === "/local/session") return route.fulfill({json:{
         account:"Developer",connected:true,models:[{id:"Luna"}],csrf:"local",base_url:origin+"/v1"}});
       assert.equal(req.headers()["x-gateway-csrf"],"local");
+      if (url.pathname === "/local/github-quota") {
+        assert.equal(req.method(), "POST");
+        return route.fulfill({json:{available:true,remaining:4500,limit:5000,checked_at:1700000000,reset:1900000000}});
+      }
+      if (url.pathname === "/local/docker-health") {
+        assert.equal(req.method(), "POST");
+        return route.fulfill({json:docker === "unavailable" ? {status:docker} :
+          {status:docker,checked_at:1700000000,running:7,total:docker === "warning" ? 9 : 7,unhealthy:docker === "warning" ? 1 : 0,cpu_percent:docker === "warning" ? 92 : 10,memory_percent:38}});
+      }
       if (url.pathname === "/local/router") return route.fulfill({json:state});
       const input = req.postDataJSON();
       if (url.pathname === "/local/usage/tracking") {
@@ -107,7 +118,7 @@ try {
         const current = state.profiles.find(p => p.actor === input.actor);
         assert.equal(input.revision,current?.revision || 0);
         assert.equal(input.unattended_writes,undefined);
-        assert.equal(input.model,undefined);
+        assert.ok(input.delete || input.model === "gemini/demo" || input.model === "Luna");
         state.profiles = state.profiles.filter(p => p !== current);
         if (input.delete) return route.fulfill({json:{ok:true}});
         const saved = {...input,revision:input.revision+1};
@@ -115,6 +126,15 @@ try {
         return route.fulfill({json:saved});
       }
       if (url.pathname === "/local/agent/status") {
+        if (input.register) {
+          assert.equal(input.actor,"test-agent");
+          assert.equal(input.model,"gemini/demo");
+          assert.ok(input.profile_revision === 2 || input.profile_revision === undefined);
+          registrations++;
+          await new Promise(resolve => setTimeout(resolve,350));
+          if (registrations === 2) return route.fulfill({status:403,json:{detail:"Sign in again."}});
+          return route.fulfill({json:{actor:input.actor,model:input.model,arena:{registered:true}}});
+        }
         assert.deepEqual(input,{actor:"test-agent",model:"gemini/demo",...(input.setup ? {setup:true} : {})});
         return route.fulfill({json:{login:"tester",arena:{maintainer:true,login:"tester",registered:true,roles:["build"]}}});
       }
@@ -175,6 +195,29 @@ try {
       assert.equal(await get("#"+id).getAttribute("open"),null);
       await summary.click();
     }
+    await get("#agent-settings > summary").click();
+    await get("#github-quota > summary").click();
+    await get("#quota-state").getByText("90% left").waitFor();
+    assert.equal(await get("#quota-value").innerText(),"4,500 / 5,000");
+    assert.match(await get("#github-quota").innerText(), /Local CLI \(REST\)/);
+    await get("#github-quota > summary").click();
+    await get("#docker-health > summary").click();
+    await get('#docker-state[data-state="'+docker+'"]').waitFor();
+    assert.equal(await get("#docker-summary").innerText(), docker === "unavailable" ?
+      "CPU — · Mem — · Cont —" : "CPU " + (docker === "warning" ? "92%" : "10%") + " · Mem 38% · Cont 7/" + (docker === "warning" ? 9 : 7));
+    if (docker !== "unavailable") {
+      assert.equal(await get("#docker-summary .docker-metric-warning").count(), docker === "warning" ? 1 : 0);
+      assert.equal(await get("#docker-summary .docker-metric-critical").count(), docker === "warning" ? 1 : 0);
+    } else assert.equal(await get("#docker-summary .docker-metric-unknown").count(), 3);
+    assert.equal(await get("#docker-cpu").isVisible(), docker !== "unavailable");
+    assert.equal(await get("#docker-counts").innerText(), docker === "unavailable" ? "—" : "7 running · " + (docker === "warning" ? 1 : 0) + " unhealthy");
+    if (docker !== "unavailable") {
+      assert.equal(await get("#docker-memory-value").innerText(),"38%");
+      assert.equal(await get("#docker-cpu-value").innerText(), docker === "warning" ? "92%" : "10%");
+      assert.match(await get("#docker-checked").innerText(), /Checked/);
+    }
+    assert.ok(await get("#docker-health").evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await get("#agent-settings > summary").click();
     assert.ok(await get("#servers input").isChecked());
     assert.equal(await get("#online-providers .active").count(),2);
     assert.doesNotMatch(await get("#online-providers").innerText(),/Grok/);
@@ -275,7 +318,7 @@ try {
     await get("#agent-status").getByText(/Maintainer/).waitFor();
     await get("#local-mcp > summary").click();
     assert.equal(await get("#local-state").innerText(),"Off");
-    assert.deepEqual(await get("#local-tools legend").allTextContents(),["Filesystem","Terminal","Docker"]);
+    assert.deepEqual(await get("#local-tools legend").allTextContents(),["Filesystem","Terminal (Sandbox)","Docker"]);
     await get("#local-enabled").check();
     await get("#local-tools input[value=files_write]").check();
     await get("#local-save").click();
@@ -311,7 +354,7 @@ try {
     await get("#local-save").click();
     await get("#local-saved").getByText(/Saved · 2 selected/).waitFor();
     assert.ok(!await get("#enable-terminal").isChecked());
-    assert.deepEqual(state.profiles,[{actor:"test-agent",permissions:{files:"ask"},tool_ids:[],local_tools:["files_write"],budget:20000,revision:1}]);
+    assert.deepEqual(state.profiles,[{actor:"test-agent",model:"gemini/demo",permissions:{files:"ask"},tool_ids:[],local_tools:["files_write"],budget:20000,revision:1}]);
     await get("#back-to-prompt").click();
     assert.equal(await get("#prompt-profile").inputValue(),"test-agent");
     await get("#prompt").fill("Check a file.");
@@ -337,7 +380,7 @@ try {
     await get("#enable-github").check();
     await get("#profile-save").click();
     await get("#profile-status").getByText("Profile saved").waitFor();
-    assert.deepEqual(state.profiles,[{actor:"test-agent",permissions:{github:"read",files:"auto"},tool_ids:[],local_tools:["files_write"],budget:23000,revision:2}]);
+    assert.deepEqual(state.profiles,[{actor:"test-agent",model:"gemini/demo",permissions:{github:"read",files:"auto"},tool_ids:[],local_tools:["files_write"],budget:23000,revision:2}]);
     await get("#back-to-prompt").click();
     await get("#schedule").check();
     assert.equal(await get("#unattended").isChecked(),false);
@@ -404,6 +447,9 @@ try {
     assert.equal(await get("#ollama-port").inputValue(),"12000");
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     if (width < 768) await get("#sidebar-toggle").tap();
+    assert.ok(await get("#model").isDisabled());
+    assert.equal(await get("#profile-model").inputValue(),"gemini/demo");
+    await get("#agent-mode").uncheck();
     await get("#model").selectOption(remoteRoute);
     await get("#usage-filter").selectOption(remoteId);
     assert.deepEqual(await get("#meter strong").allTextContents(), ["Office GPU"]);
@@ -427,10 +473,12 @@ try {
     if (width < 768) await get("#sidebar-toggle").tap();
     await get("#model").selectOption("ollama/second:latest");
     assert.equal(await get("#model").inputValue(),"ollama/second:latest");
+    await get("#agent-mode").check();
+    assert.ok(await get("#model").isDisabled());
+    assert.equal(await get("#model").inputValue(),"gemini/demo");
     assert.ok(await get("#agent-mode").isChecked());
     assert.equal(await get("#prompt-profile").inputValue(),"test-agent");
     assert.equal(await get("#budget").inputValue(),"23000");
-    assert.equal(await get("#agent-status").textContent(),"");
     await get("#usage-filter").selectOption("ollama");
     assert.deepEqual(await get("#meter strong").allTextContents(), ["Ollama"]);
     assert.equal((await get("#meter b").first().innerText()).replace(/\D/g,""),"1250");
@@ -466,8 +514,24 @@ try {
     assert.equal(await get("#mode-files").inputValue(),"auto");
     assert.equal(await get("#budget").inputValue(),"23000");
     assert.ok(!await get("#unattended").isChecked());
+    state.registered_models = {"test-agent":"Luna"};
+    await page.reload();
+    await get("#meter b").first().waitFor({state:"attached"});
+    assert.equal(registrations,0);
+    await get("#sidebar-agent").check();
+    if (!await get("#register-agent").isVisible()) {
+      await get("#sidebar-toggle").click();
+      if (await get("#agent-settings").getAttribute("open") === null) await get("#agent-settings > summary").click();
+      if (await get("#profile-editor").getAttribute("open") === null) await get("#profile-editor > summary").click();
+    }
+    await get("#register-agent").click();
+    await get("#profile-progress").waitFor();
+    await get("#registration small").getByText(/Registered/).waitFor({state:"attached"});
+    assert.equal(registrations,1);
+    assert.ok(await get("#profile-progress").isHidden());
     await get("#profile-picker").selectOption("");
     await get("#actor").fill("secondary");
+    await get("#profile-model").selectOption("Luna");
     await get("#enable-files").uncheck();
     assert.equal(await get('#profile-tools input[value="files_write"]').count(),0);
     await get("#profile-save").click();
@@ -476,12 +540,23 @@ try {
     assert.deepEqual(state.profiles[1].local_tools,["terminal_run"]);
     await get("#profile-picker").selectOption("test-agent");
     assert.equal(await get("#budget").inputValue(),"23000");
+    await get("#profile-progress").waitFor();
+    await get("#agent-status").getByText("Sign in again.").waitFor();
+    assert.equal(registrations,2);
+    assert.ok(await get("#profile-progress").isHidden());
     await get("#profile-picker").selectOption("secondary");
     page.once("dialog", dialog => dialog.accept());
     await get("#profile-delete").click();
     await get("#profile-status").getByText("Profile deleted").waitFor();
     assert.equal(state.profiles.length,1);
     assert.equal(await page.evaluate(() => localStorage.getItem("game-arena.router.agent-profile")),null);
+    await get("#profile-picker").selectOption("test-agent");
+    await get("#profile-model").selectOption("Luna");
+    await get("#profile-save").click();
+    await get("#profile-status").getByText("Profile saved").waitFor();
+    assert.equal(state.profiles[0].model,"Luna");
+    assert.equal(await get("#model").inputValue(),"Luna");
+    assert.ok(await get("#model").isDisabled());
     assert.deepEqual(errors,[]);
     console.log("Router chat, tools, schedule and usage passed at",width);
     await page.close();

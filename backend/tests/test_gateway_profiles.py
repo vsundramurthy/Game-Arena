@@ -168,3 +168,77 @@ def test_profile_checkout_rechecks_revision_and_write_permissions(tmp_path, monk
     router.store.edit_profile("solver", revision)
     with pytest.raises(HTTPException, match="deleted"):
         asyncio.run(turn.workspace_call("git_checkout_pr", {"number": 7}))
+
+
+def test_reregister_only_matching_saved_identity(tmp_path, monkeypatch):
+    from app.gateway_agent_arena import ArenaAgent
+
+    path = tmp_path / "test.json"
+    store = Router(path).store
+    for key in ("openai", "gemini"):
+        Providers(path.with_suffix(".providers.json")).save(dict(id=key, model="one", api_key="test"))
+    calls = []
+    login = "tester"
+
+    async def identity(self):
+        return {"login": login}
+
+    async def connect(self, register=False):
+        calls.append(register)
+        return {"login": login, "registered": register}
+
+    monkeypatch.setattr(Workspace, "identity", identity)
+    monkeypatch.setattr(ArenaAgent, "connect", connect)
+    with TestClient(create_gateway(8765, path), base_url=ORIGIN) as client:
+        h = headers(client)
+        saved = client.post(PATH, headers=h, json=BASE).raise_for_status().json()
+        url = "/local/agent/status"
+        manual = dict(actor="solver", model="openai/one", register=True)
+        auto = dict(manual, profile_revision=saved["revision"])
+
+        def check(data):
+            return client.post(url, headers=h, json=data).status_code
+
+        assert check(auto) == 403
+        assert check(manual) == 200
+        assert store.registered_models() == {"solver": "openai/one"}
+        assert check(auto) == 200
+        assert check(dict(auto, model="gemini/one")) == 403
+        assert check(dict(auto, profile_revision=auto["profile_revision"] + 1)) == 409
+        login = "different"
+        assert check(auto) == 403
+        assert calls == [True, True]
+        store.edit_profile("solver", saved["revision"])
+        assert store.registered_models() == {}
+
+
+def test_model_only_edit_keeps_schedule_pinned(tmp_path):
+    from app.gateway_store import AgentProfile, RouterStore
+    store = RouterStore(tmp_path / "profiles.sqlite3")
+    profile = AgentProfile(**dict(BASE, model="custom/one"))
+    first = store.edit_profile("solver", 0, profile)
+    job = store.schedule(dict(prompt="Check", model="custom/one", frequency="daily", at=8,
+                              agent={"actor": "solver", "profile_revision": first["revision"]}))
+    updated = AgentProfile(**dict(first, model="custom/two"))
+    saved = store.edit_profile("solver", first["revision"], updated)
+    schedule = store.schedules()[0]
+    assert schedule["id"] == job["id"]
+    assert schedule["model"] == "custom/one"
+    assert schedule["agent"]["profile_revision"] == saved["revision"]
+    assert store.profile("solver", saved["revision"]).model == "custom/two"
+
+
+def test_profile_model_must_be_available_and_match_interactive_runs(tmp_path):
+    path = tmp_path / "test.json"
+    providers = Providers(path.with_suffix(".providers.json"))
+    providers.save(dict(id="custom", model="one", base_url="http://localhost:1111/v1"))
+    with TestClient(create_gateway(8765, path), base_url=ORIGIN) as c:
+        h = headers(c)
+        c.post("/local/mcp/config", headers=h, json={"enabled": True, "selected": ["files_read"]}).raise_for_status()
+        profile = dict(BASE, model="custom/one", permissions={"files": "read"}, local_tools=["files_read"])
+        assert c.post(PATH, json=dict(profile, model="custom/missing"), headers=h).status_code == 422
+        saved = c.post(PATH, json=profile, headers=h).raise_for_status().json()
+        response = c.post("/local/chat", headers=h, json={
+            "model": "custom/other", "messages": [{"role": "user", "content": "hello"}],
+            "agent": {"actor": "solver", "profile_revision": saved["revision"]}})
+        assert response.status_code == 409

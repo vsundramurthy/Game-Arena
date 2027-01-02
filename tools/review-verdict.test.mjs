@@ -94,6 +94,7 @@ test("game-arena-vs-merge-bot[bot] counts as an independent review principal for
     commit_id: HEAD,
     submitted_at: "2026-12-31T12:00:00Z",
     user: { login: MERGE_APP_LOGIN, type: "Bot" },
+    body: `Review by ${MERGE_APP_LOGIN}. Head: ${HEAD}`,
     ...overrides,
   });
   const vsCtx = (extra = {}) => ({
@@ -108,4 +109,7 @@ test("game-arena-vs-merge-bot[bot] counts as an independent review principal for
   assert.equal(shadowReviewVerdict([mergeReview()], HEAD, "vsundramurthy", vsCtx({ drivingActor: "grok-bot", builderActors: ["grok-bot"] })), null);
   assert.equal(shadowReviewVerdict([mergeReview({ state: "CHANGES_REQUESTED" }), hv()], HEAD, "vsundramurthy", vsCtx({ drivingActor: "grok-bot" })), "changes");
   assert.equal(humanMaintainerVerdict([mergeReview()], HEAD, vsCtx()), null);
+  // GitHub can attach an old approval to a new head; only the head named in the review counts (#518).
+  const moved = mergeReview({ body: `Review by ${MERGE_APP_LOGIN}. Head: ${"d".repeat(40)}` });
+  assert.equal(shadowReviewVerdict([moved], HEAD, "vsundramurthy", vsCtx({ drivingActor: "grok-bot" })), null);
 });

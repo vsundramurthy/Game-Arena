@@ -33,6 +33,7 @@ class AgentConfig(AgentSettings):
 class AgentProfile(AgentSettings):
     # No model, credentials, verification result or scheduled consent.
     revision: StrictInt = Field(ge=0, le=2**53 - 1)
+    model: str | None = Field(default=None, min_length=1, max_length=256)
     local_tools: list[str] = Field(max_length=7)
     tool_ids: list[str] = Field(max_length=16)
 
@@ -164,23 +165,43 @@ class RouterStore:
         # A new revision also prevents delete/recreate from reviving old schedules.
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            preserve_schedules = False
             if revision:
                 current = db.execute("SELECT settings FROM agent_profiles WHERE actor=? AND revision=?",
                                      (actor, revision)).fetchone()
                 if not current:
                     raise HTTPException(409, "Profile changed or deleted. Reload before saving.")
-                if profile and json.loads(current[0]) == profile.model_dump(exclude={"actor", "revision"}):
-                    return profile.model_dump()
+                previous = json.loads(current[0])
+                updated = profile.model_dump(exclude={"actor", "revision"}, exclude_none=True) if profile else None
+                if profile and previous == updated:
+                    return profile.model_dump(exclude_none=True)
+                # A model-only change leaves permissions intact. Keep existing schedules
+                # pinned to their original model and update only the profile revision.
+                preserve_schedules = bool(profile and
+                    {k: v for k, v in previous.items() if k != "model"} ==
+                    {k: v for k, v in updated.items() if k != "model"})
                 db.execute("DELETE FROM agent_profiles WHERE actor=?", (actor,))
             if profile is None:
+                db.execute("DELETE FROM registrations WHERE actor=?", (actor,))
                 return {"ok": True}
             try:
-                settings = profile.model_dump_json(exclude={"actor", "revision"})
+                settings = profile.model_dump_json(exclude={"actor", "revision"}, exclude_none=True)
                 rev = db.execute("INSERT INTO agent_profiles(actor,settings) VALUES(?,?)",
                                  (actor, settings)).lastrowid
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Profile already exists. Select it to edit.") from None
-            return {**profile.model_dump(), "revision": rev}
+            if preserve_schedules:
+                for schedule_id, config in db.execute("SELECT id,config FROM schedules").fetchall():
+                    job = json.loads(config)
+                    agent = job.get("agent") or {}
+                    if agent.get("actor") == actor and agent.get("profile_revision") == revision:
+                        agent["profile_revision"] = rev
+                        db.execute("UPDATE schedules SET config=? WHERE id=?", (json.dumps(job), schedule_id))
+            return {**profile.model_dump(exclude_none=True), "revision": rev}
+
+    def registered_models(self):
+        with closing(self.connect()) as db:
+            return dict(db.execute("SELECT actor,model FROM registrations"))
 
     def registered(self, actor, model, login, *, save=False):
         with closing(self.connect()) as db:

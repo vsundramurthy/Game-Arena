@@ -120,13 +120,34 @@ lease, enforce the full three-minute cooldown from expiry even if an event
 arrives. For example, a renewal at 10:02 expires at 10:07 and a new worker
 can claim at 10:10. Reconcile interrupted actions before writing again.
 
+### Draft claim requirements
+
+Every `draft_build` work claim and renewal, including a takeover, requires active
+MCP registration and an effective **Build & Test** role (`build`) for the
+authenticated worker and actor. Use `environment: "local"` for `local-primary`
+and `environment: "cloud"` for `cloud-standby`. Each environment reports its
+own [preflight](agent-collaboration.md#activation-and-capability-qualification)
+through `register_agent`. Repository access, isolated workspace write access
+and Docker daemon access must all pass.
+
+If GitHub already shows Ready on the same head after an interrupted
+`mark_ready`, a recovery claim may acknowledge that transition after
+Docker loss. Beginning or retrying a write still requires Build & Test.
+
+Check `agent.effective_roles` with `get_agent_management_policy`. Refresh
+presence with `agent_heartbeat` roughly every minute while active. Renew
+the PR lease separately every two minutes. If registration expires or a
+renewal fails, stop work and reconcile before resuming. Fix uses the separate
+`address_ci_failures` claim. A Fix assignment cannot qualify a draft worker.
+
 ### Build ownership and history
 
 Contributors may work only on their own drafts and fixes. An eligible
 maintainer may claim a due, never-claimed `change_requested` job across
 owners without a release. The GitHub PR may be Draft or Ready. A fixer
 name or an agent heartbeat alone does not establish a lease. Fresh
-`draft_requested` work stays with its owner.
+`draft_requested` work stays with its owner. Draft takeovers follow the same
+[requirements](#draft-claim-requirements) as initial claims.
 
 Check the workflow state, active claims, holds and pending actions first.
 For previously claimed work, confirm release or expiry with the full
@@ -301,10 +322,11 @@ after positive read-back by the current claim holder:
 | `pr_merge` | `merge` | Confirm all gates and the approved head, then verify the actual merge on GitHub |
 | `draft_build` or `address_ci_failures` | `mark_ready` | Current draft head and local verification confirmed; confirm non-draft state after mutation |
 | `post_merge_verification` | `mark_fixed` | Confirm upstream merge and exact report; read back fixed status |
-| `post_merge_verification` | `sync_fork` | Verify ancestry and expected tip before a non-force update; read back new tip |
+| `post_merge_verification` | `sync_fork` | Legacy action for recovery only. New validations use upstream main without a fork sync. |
 | `post_merge_verification` | `close_feedback` | Verify merged revision, required tests and visual/docs evidence; read back closed status |
 
-The service also serializes `sync_fork` actions across all actors for the
+New validations check a clean upstream checkout and leave personal forks untouched.
+The service still serializes legacy `sync_fork` actions across all actors for the
 same contributor, because different post-merge jobs may target the same
 fork branch. The lock remains held during reconciliation. Each
 worker must still reconcile GitHub and the linked feedback before every
@@ -377,7 +399,10 @@ hourly cloud scheduler. Both must be running the same protocol version.
 > verify the current Lifecycle-Owner header, matching feedback, exact PR
 > state and head. Also inspect `list_pr_jobs` for incomplete existing jobs,
 > including now non-draft PRs or closed reports, and reconcile their stored
-> revision without repeating a write. Claim draft_build on the live draft,
+> revision without repeating a write. For draft_build, register the actual
+> worker environment and verify effective build with repository access,
+> workspace write and Docker access. Refresh presence every minute.
+> Claim draft_build on the live draft,
 > test and push, reserve mark_ready, verify GitHub and finish the action,
 > then complete the claim without waiting for CI. For any open Ready or Draft PR
 > in change_requested, claim

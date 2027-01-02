@@ -145,7 +145,12 @@ to confirm the new permissions and any unattended changes.
 
 Verify the GitHub CLI login and set up a separate workspace for the actor. Use **Sign in with GitHub for
 Arena writes** to request write scope, then verify and register the actor
-for the chosen model. A read-only grant cannot establish maintainer access.
+for the chosen model. After **Register agent** succeeds, enabling Agent with
+the remembered profile or selecting that profile in Agent mode repeats
+registration for its registered model. The progress bar stays visible until
+the gateway confirms registration or shows an error. A different model or
+GitHub account requires manual registration. Deleting the profile clears its
+local registration. A read-only grant cannot establish maintainer access.
 Refresh checks the connection and reloads tools without widening the grant.
 Registration cannot grant roles that the Arena service has not approved.
 
@@ -323,3 +328,49 @@ reassess before trying again. An immediate identical retry stops, as does a
 second identical failure or a fifth recoverable failure in one run. Permission
 loss, stale claims and uncertain writes stop execution. Publishing still
 requires confirmation.
+
+### Private shadow requests from another machine
+
+The requester connects to the production Game Arena Feedback MCP as an
+approved writer and registers its own actor and environment. The gateway
+worker uses the same GitHub account with an approved local `chatgpt` actor
+and authorized Luna access. Set `GAME_ARENA_SHADOW_BRIDGE=1` on the worker
+when you want it to accept private requests. The local gateway continues to
+listen on loopback. It opens an outbound connection to production.
+
+The server uses the Neon integration's `DATABASE_URL_UNPOOLED` for a direct
+connection to the same database as `DATABASE_URL`. Ordinary MCP
+transactions can continue using the transaction pool. The event stream
+uses PostgreSQL notifications and reconnects regularly. The durable queue
+is checked after every subscription, including after the gateway was off.
+
+1. After starting a new chat, call `list_my_shadow_requests` with your actor
+   and environment to find existing jobs and avoid sending the same task again.
+2. Call `ping_shadow_gateway` with your actor and environment to check whether
+   the gateway is online, accepting jobs, and has a free slot.
+3. Call `request_shadow` with the requesting actor, its registered
+   environment, the open upstream PR number, the `code-review` skill, the
+   task text and a unique request key. Reuse that key if delivery is
+   uncertain. A repeated request returns the existing job's status and
+   session ID when available. The receipt says whether a gateway is listening and has a
+   free slot. An offline request stays queued until a gateway reconnects
+   or the request expires. Keep credentials out of the task.
+4. Save the returned request ID. Use `get_shadow_result` with that ID,
+   actor and environment to read status and receive the private findings.
+5. Check the returned PR head before acting on the findings. A moved head
+   requires a fresh request.
+
+Each account can run up to four short-lived shadow sessions. The gateway
+shows as offline when its heartbeat expires. Expired claims can be recovered and
+an old worker cannot submit a result after takeover. Each pending request
+expires after 30 minutes. Results are available to the requesting actor on
+the authenticated account for up to 24 hours. The shadow reads the PR diff
+and returns text. It has no editing, publishing or merge tools.
+
+Only one queued or running request can target the same PR and shadow actor
+on an account. A duplicate from the original requester returns its existing
+request ID. Other requesters see that the PR is already covered.
+
+A reconnect to the event stream keeps reviews already running. A gateway
+process restart loses its in-memory reviews. Another worker can recover an
+unfinished request after the lease expires.

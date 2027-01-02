@@ -115,11 +115,16 @@
               <div class="stack">
                 <label>Profile name<input type="text" id="actor" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32"></label>
                 <small>The profile name is your actor. Use lowercase letters, digits and single hyphens.</small>
+                <label>Agent model
+                  <select id="profile-model"><option value="">Select a model</option></select>
+                </label>
+                <small>Saved with this profile and selected automatically when the agent starts.</small>
                 <div class="row">
                   <button id="verify-agent" class="quiet" type="button">Verify identity</button>
                   <button id="setup-agent" class="quiet" type="button">Set up workspace</button>
                 </div>
                 <small>Use the local GitHub CLI account and a separate Game Arena checkout.</small>
+                <progress id="profile-progress" aria-label="Registering agent" hidden></progress>
                 <div id="agent-status" role="status"></div>
                 <button id="authorize-agent" class="quiet" type="button">Sign in with GitHub for Arena writes</button>
                 <button id="register-agent" type="button">Register agent</button>
@@ -130,12 +135,30 @@
                 <small>Read allows inspection. Ask requires confirmation for changes. Auto allows changes without asking, including enabled Game Arena writes. Publishing and merging always ask.</small>
                 <label>Token budget per run<input id="budget" type="number" min="1000" max="1000000" value="20000" required></label>
                 <small>Checked between steps. A response may exceed the remaining budget.</small>
-                <small id="profile-note" hidden>Changing or deleting this profile stops its existing schedules. Recreate them to use the new settings.</small>
+                <small id="profile-note" hidden>Model changes preserve scheduled models. Changing permissions or deleting this profile stops its schedules.</small>
                 <div class="row">
                   <button type="button" id="profile-save">Save profile</button>
                   <button type="button" class="quiet" id="profile-delete" hidden>Delete</button>
                 </div>
                 <small role="status" id="profile-status"></small>
+              </div>
+            </details>
+            <details id="github-quota">
+              <summary>GitHub quota <span id="quota-state" role="status">Checking…</span></summary>
+              <div class="docker-metrics">
+                <div><label for="quota-meter">Local CLI (REST)</label><meter id="quota-meter" min="0" max="100" hidden></meter><span id="quota-value">—</span></div>
+                <div id="quota-checked"></div>
+              </div>
+            </details>
+            <details id="docker-health">
+              <summary>Docker <span id="docker-summary" role="status" title="CPU usage, memory usage and running / total containers. Red indicates unhealthy containers.">Checking…</span></summary>
+              <div class="docker-metrics">
+                <div id="docker-state" role="status">Checking…</div>
+                <div><label for="docker-cpu">CPU</label><meter id="docker-cpu" min="0" max="100" hidden></meter><span id="docker-cpu-value">—</span></div>
+                <div><label for="docker-memory">Memory</label><meter id="docker-memory" min="0" max="100" hidden></meter><span id="docker-memory-value">—</span></div>
+                <div>Containers <span id="docker-counts">—</span></div>
+                <div id="docker-reason"></div>
+                <div id="docker-checked"></div>
               </div>
             </details>
             <button id="back-to-prompt" type="button">Back to prompt</button>
@@ -179,6 +202,10 @@
         </div>
       </section>
       <form id="prompt-form">
+        <div id="registration" role="status" hidden>
+          <progress aria-label="Registering agent" hidden></progress>
+          <small></small>
+        </div>
         <div class="row prompt-head">
           <label class="row"><input type="checkbox" id="agent-mode"> Agent</label>
           <select id="prompt-profile" aria-label="Development agent profile" hidden></select>

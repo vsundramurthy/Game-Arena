@@ -37,6 +37,7 @@ const permissions = new Map();
 const profilePicker = byId("profile-picker");
 const promptProfile = byId("prompt-profile");
 const profileEditor = byId("profile-editor");
+const profileModel = byId("profile-model");
 const profileStatus = byId("profile-status");
 const lastProfileKey = "game-arena.router.agent-profile";
 let profile = null;
@@ -108,7 +109,7 @@ function refreshControls() {
   disconnect.hidden = !connected;
   disconnect.disabled = busy;
   createKey.disabled = !ready || busy || !session.models.some(m => m.id === model.value);
-  model.disabled = !session || busy || !online.length;
+  model.disabled = !session || busy || !online.length || Boolean(agentMode.checked && profile?.model);
   prompt.disabled = !ready || busy;
   send.disabled = !ready || busy;
   schedule.disabled = busy;
@@ -182,10 +183,37 @@ function models() {
     model.prepend(new Option("Select a model", ""));
     model.value = "";
   }
+  updateProfileModels();
+  if (agentMode.checked && profile?.model) applyProfileModel();
   if (current !== model.value) model.onchange();
   else refreshControls();
 }
+
+function updateProfileModels(selected = profileModel.value) {
+  const options = [...model.options].filter(o => o.value).map(o => new Option(o.text, o.value));
+  if (selected && !options.some(o => o.value === selected)) {
+    options.push(new Option(selected + " · Unavailable", selected));
+  }
+  profileModel.replaceChildren(new Option("Select a model", ""), ...options);
+  profileModel.value = selected || "";
+}
+
+function applyProfileModel() {
+  if (!profile?.model) return;
+  const available = [...model.options].some(o => o.value === profile.model && !o.text.endsWith(" · Unavailable"));
+  if (!available) {
+    if (![...model.options].some(o => !o.value)) model.prepend(new Option("Model unavailable", ""));
+    model.value = "";
+    byId("agent-status").textContent = "Saved model unavailable. Reconnect its provider or edit the profile.";
+    return;
+  }
+  if (model.value !== profile.model) {
+    model.value = profile.model;
+    model.onchange();
+  }
+}
 model.onchange = () => {
+  queueMicrotask(registerSelected);
   unattended.checked = false;
   byId("agent-status").textContent = "";
   if (messages.length) clearConversation();
@@ -1101,7 +1129,7 @@ function connectArena(write) {
   });
 }
 
-const toolGroups = {github:"GitHub",files:"Files",terminal:"Terminal",docker:"Docker",arena:"Game Arena"};
+const toolGroups = {github:"GitHub",files:"Files",terminal:"Terminal (Sandbox)",docker:"Docker",arena:"Game Arena"};
 for (const [id,name] of Object.entries(toolGroups)) {
   const row = element("div","","row");
   const label = element("label","","row");
@@ -1134,12 +1162,18 @@ function configureAgent() {
 }
 
 agentMode.onchange = () => {
+  if (agentMode.checked && !profile) updateProfileModels(model.value);
+  if (agentMode.checked) applyProfileModel();
   refreshControls();
   if (agentMode.checked && !profile) configureAgent();
+  registerSelected();
 };
 byId("sidebar-agent").onchange = event => {
   agentMode.checked = event.target.checked;
+  if (agentMode.checked && !profile) updateProfileModels(model.value);
+  if (agentMode.checked) applyProfileModel();
   refreshControls();
+  registerSelected();
 };
 byId("configure-agent").onclick = configureAgent;
 byId("authorize-agent").onclick = () => connectArena(true);
@@ -1203,6 +1237,8 @@ function selectProfile(name) {
   byId("profile-save").disabled = Boolean(profile);
   byId("profile-delete").hidden = byId("profile-note").hidden = !profile;
   byId("budget").value = profile?.budget ?? 20000;
+  updateProfileModels(profile?.model || router.registered_models?.[profile?.actor] || model.value);
+  if (agentMode.checked) applyProfileModel();
   localSelection = new Set(profile?.local_tools || []);
   customSelection = new Set(profile?.tool_ids.filter(id => id !== "arena") || []);
   for (const [id,{check,mode}] of permissions) {
@@ -1223,6 +1259,7 @@ function changeProfile(event) {
   }
   if (messages.length) clearConversation();
   selectProfile(next);
+  registerSelected();
   if (!profile || event.target === profilePicker) configureAgent();
 }
 profilePicker.onchange = promptProfile.onchange = changeProfile;
@@ -1278,7 +1315,8 @@ function profileData() {
   }
   const tool_ids = [...customSelection];
   if (selected.arena) tool_ids.unshift("arena");
-  return {actor,permissions:selected,budget:budget.valueAsNumber,tool_ids,
+  if (!profileModel.value) throw new Error("Choose an agent model.");
+  return {actor,model:profileModel.value,permissions:selected,budget:budget.valueAsNumber,tool_ids,
     local_tools:tools.map(t => t.name),revision:profile?.revision || 0};
 }
 
@@ -1303,6 +1341,7 @@ byId("profile-delete").onclick = () => runSettings(async () => {
   await readJson(await post("/local/agent/profiles",{actor:profile.actor,revision:profile.revision,delete:true}));
   router.profiles = router.profiles.filter(p => p.actor !== profile.actor);
   selectProfile("");
+  byId("registration").hidden = true;
   profileStatus.textContent = "Profile deleted";
   renderSchedules();
 });
@@ -1326,13 +1365,39 @@ function agentOptions() {
   return {actor:profile.actor,profile_revision:profile.revision,unattended_writes:schedule.checked && unattended.checked};
 }
 
+function registerSelected() {
+  const banner = byId("registration");
+  banner.hidden = true;
+  if (!agentMode.checked || !profile || profileDirty || !model.value || pending || settingsBusy) return;
+  if (router.registered_models?.[profile.actor] !== model.value) {
+    if (router.registered_models?.[profile.actor]) {
+      banner.hidden = false;
+      banner.querySelector("small").textContent = "Register this profile for the selected model first.";
+    }
+    return;
+  }
+  checkAgent({register:true,profile_revision:profile.revision});
+}
+
 function checkAgent(options) {
   runSettings(async () => {
     const status = byId("agent-status");
-    status.textContent = "Checking access…";
+    const banner = byId("registration");
+    const label = banner.querySelector("small");
+    const progress = banner.querySelector("progress");
+    const registering = Boolean(options.register);
+    banner.hidden = !registering;
+    progress.hidden = byId("profile-progress").hidden = !registering;
+    status.textContent = registering ? "Registering " + actor.value + "…" : "Checking access…";
+    label.textContent = status.textContent;
     try {
       const info = await readJson(await post("/local/agent/status",{...identity(),...options}));
       const arena = info.arena || {};
+      if (registering) {
+        if (!arena.registered) throw new Error(arena.error || "Registration was not confirmed.");
+        router.registered_models = {...router.registered_models,[info.actor]:info.model};
+        label.textContent = "Registered · " + info.actor + " · " + info.model;
+      }
       status.textContent = [
         "GitHub · " + (info.login || "Offline") + (info.repo_access ? " · Repository access" : ""),
         "Workspace · " + (info.ready ? info.workspace : "Not set up") + (info.workspace_write ? " · Writable" : ""),
@@ -1344,6 +1409,9 @@ function checkAgent(options) {
       ].filter(Boolean).join("\n");
     } catch (error) {
       status.textContent = error.message;
+      if (registering) label.textContent = error.message;
+    } finally {
+      progress.hidden = byId("profile-progress").hidden = true;
     }
   });
 }
@@ -1395,7 +1463,7 @@ function requestDecision(request) {
   panel.scrollIntoView({block:"nearest"});
 }
 
-const localGroups = {files:"Filesystem",terminal:"Terminal",docker:"Docker"};
+const localGroups = {files:"Filesystem",terminal:"Terminal (Sandbox)",docker:"Docker"};
 const localPanel = byId("local-mcp");
 const localEnabled = byId("local-enabled");
 const localTools = byId("local-tools");
@@ -1546,3 +1614,115 @@ function renderLocalRequests(requests) {
   details.append(summary,args,approve);
   box.replaceChildren(row,details,error);
 }
+
+// Only request the shared local sample while its panel is visible.
+function watchDockerHealth(reposition = () => {}) {
+  const panel = byId("docker-health");
+  let timer, next = 0, pending = false, retries = 0;
+  const labels = {checking:"Checking…", healthy:"Healthy", warning:"Warning",
+    unavailable:"Engine unavailable", timeout:"Check timed out", error:"Check unavailable"};
+  function render(sample) {
+    const state = byId("docker-state");
+    state.dataset.state = sample.status;
+    state.textContent = labels[sample.status] || labels.error;
+    const summary = byId("docker-summary");
+    if (sample.status === "checking") summary.textContent = "Checking…";
+    else {
+      const metric = (text, level) => {
+        const item = document.createElement("span");
+        item.className = "docker-metric-" + level;
+        item.textContent = text;
+        return item;
+      };
+      const percent = value => Number.isFinite(value) ? Math.round(value) + "%" : "—";
+      const level = value => !Number.isFinite(value) ? "unknown" : value >= 95 ? "critical" : value >= 80 ? "warning" : "good";
+      const counts = Number.isInteger(sample.running) && Number.isInteger(sample.total);
+      const containers = counts ? sample.running + "/" + sample.total : "—";
+      const health = !counts ? "unknown" : sample.unhealthy > 0 ? "critical" : sample.running < sample.total ? "warning" : "good";
+      summary.replaceChildren(metric("CPU " + percent(sample.cpu_percent), level(sample.cpu_percent)), " · ",
+        metric("Mem " + percent(sample.memory_percent), level(sample.memory_percent)), " · ",
+        metric("Cont " + containers, health));
+    }
+    for (const metric of ["cpu","memory"]) {
+      const value = sample[metric + "_percent"];
+      const bar = byId("docker-" + metric);
+      bar.hidden = !Number.isFinite(value);
+      if (!bar.hidden) bar.value = value;
+      byId(bar.id + "-value").textContent = bar.hidden ? "—" : Math.round(value) + "%";
+    }
+    byId("docker-counts").textContent = Number.isInteger(sample.running) ?
+      sample.running + " running · " + (sample.unhealthy ?? "—") + " unhealthy" : "—";
+    byId("docker-reason").textContent = sample.reason || "";
+    byId("docker-checked").textContent = sample.checked_at ?
+      "Checked " + new Date(sample.checked_at * 1000).toLocaleTimeString() : "No completed check";
+    reposition();
+  }
+  async function refresh() {
+    clearTimeout(timer);
+    if (document.hidden || !panel.getClientRects().length || pending) return;
+    if (!session?.csrf) return;
+    if (Date.now() < next) {
+      timer = setTimeout(refresh, next - Date.now());
+      return;
+    }
+    pending = true;
+    let sample;
+    try {
+      sample = await readJson(await post("/local/docker-health", {}, AbortSignal.timeout(10000)));
+    } catch {
+      sample = {status:"error", reason:"Could not reach the gateway health check."};
+    } finally {
+      pending = false;
+    }
+    render(sample);
+    // A cold cache may still be collecting its first measurement.
+    const checking = sample.status === "checking" && retries < 4;
+    retries = checking ? retries + 1 : 0;
+    next = Date.now() + (checking ? 2500 : 60000);
+    refresh();
+  }
+  panel.addEventListener("toggle", () => { reposition(); refresh(); });
+  document.addEventListener("visibilitychange", refresh);
+  new ResizeObserver(refresh).observe(panel);
+}
+watchDockerHealth();
+
+// Share a bounded REST quota sample across panel refreshes.
+function watchGitHubQuota() {
+  const panel = byId("github-quota");
+  let timer, next = 0, pending = false;
+  async function refresh() {
+    clearTimeout(timer);
+    if (document.hidden || !panel.getClientRects().length || pending || !session?.csrf) return;
+    if (Date.now() < next) {
+      timer = setTimeout(refresh, next - Date.now());
+      return;
+    }
+    pending = true;
+    let sample;
+    try {
+      sample = await readJson(await post("/local/github-quota", {}, AbortSignal.timeout(6000)));
+    } catch {
+      sample = {};
+    } finally {
+      pending = false;
+    }
+    const meter = byId("quota-meter"), state = byId("quota-state");
+    const valid = sample.available && Number.isFinite(sample.remaining) && sample.limit > 0;
+    const percent = valid ? Math.floor(100 * sample.remaining / sample.limit) : null;
+    meter.hidden = !valid;
+    if (valid) meter.value = percent;
+    state.textContent = valid ? percent + "% left" : "Unavailable";
+    byId("quota-value").textContent = valid ?
+      sample.remaining.toLocaleString() + " / " + sample.limit.toLocaleString() : "—";
+    const clock = value => new Date(value * 1000).toLocaleTimeString();
+    byId("quota-checked").textContent = valid ?
+      "Checked " + clock(sample.checked_at) + " · Resets " + clock(sample.reset) : "Quota unavailable";
+    next = Date.now() + 60000;
+    refresh();
+  }
+  panel.addEventListener("toggle", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  new ResizeObserver(refresh).observe(panel);
+}
+watchGitHubQuota();
