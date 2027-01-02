@@ -8,11 +8,17 @@ const OTHER_HEAD = "b".repeat(40);
 
 test("merge subjects use only the primary trailing feedback ID", () => {
   const pr = { number: 470, title: "Related #98 · Fix input (#279)", body: "Related #123" };
-  assert.equal(mergeSubject(pr), "(PR #470) (Feedback #279)");
-  assert.equal(mergeSubject({ ...pr, title: "Fix PR (Feedback #279)" }), "(PR #470) (Feedback #279)");
+  assert.equal(mergeSubject(pr), "Related #98 · Fix input (PR #470) (Feedback #279)");
+  assert.equal(mergeSubject({ ...pr, title: "Fix PR (Feedback #279)" }), "Fix PR (PR #470) (Feedback #279)");
   assert.equal(mergeSubject({ ...pr, title: "Fix (Feedback #279) extra" }), "PR #470");
   assert.equal(mergeSubject({ ...pr, title: "Fix PR (#98)" }), "PR #470");
   assert.equal(mergeSubject({ number: 470 }), "PR #470");
+});
+
+test("legacy feedback suffix appears once in the workflow merge subject", () => {
+  assert.equal(mergeSubject({
+    number: 471, title: "Find the full CI run behind many description edits (#462)"
+  }), "Find the full CI run behind many description edits (PR #471) (Feedback #462)");
 });
 
 function greenChecks() {
