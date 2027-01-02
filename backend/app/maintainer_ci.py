@@ -70,7 +70,8 @@ def _lobby(binding, protected):
     waiting = 0
     # Body/title edits recheck rules only. Never piece together a full run
     # from multiple attempts or look past a failed or in-progress full run.
-    for run in _runs(binding, "lobby-smoke")[:3]:
+    # Every edit adds a run, so search the whole page that _runs verified.
+    for run in _runs(binding, "lobby-smoke"):
         jobs = _jobs(run, "Lobby startup")
         if any(result in ("failure", "timed_out") for name, result in jobs.items()
                if not (protected and name == "enforce-rules")):
