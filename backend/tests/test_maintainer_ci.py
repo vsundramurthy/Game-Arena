@@ -226,6 +226,40 @@ class MaintainerCiTests(TestCase):
                 with self.subTest(job=job["name"]), patch.dict(job, conclusion=result):
                     self.blocked(protected=True)
 
+    def test_newer_passing_rules_run_clears_the_wait(self):
+        # Feedback #525: on PR #526 only the description was wrong. Waiting for a
+        # review-event run blocked the review claim that would have created it.
+        self.waiting()
+        edit = self.rules_only(12)
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=True), 10)
+        self.blocked(protected=False)
+        for changed in (dict(status="in_progress"), dict(run_attempt=2), dict(conclusion="failure"),
+                        dict(head_sha="b" * 40), dict(pull_requests=[{"number": 7}])):
+            with self.subTest(changed=changed), patch.dict(edit, changed):
+                self.blocked(protected=True)
+        for conclusion in ("failure", "skipped", "cancelled"):
+            with self.subTest(rules=conclusion), patch.dict(self.jobs[12][0], conclusion=conclusion):
+                self.blocked(protected=True)
+        for name in ("security", SHARDS[0]):
+            job = next(job for job in self.jobs[10] if job["name"] == name)
+            with self.subTest(job=name), patch.dict(job, conclusion="failure"):
+                with self.assertRaises(maintainer_ci.SelectedJobFailed):
+                    maintainer_ci.verify(BINDING, protected=True)
+
+    def test_newest_rules_result_decides_the_wait(self):
+        self.waiting()
+        self.rules_only(12)
+        # A later edit that fails the rules waits again.
+        broken = self.rules_only(13)
+        broken["conclusion"] = self.jobs[13][0]["conclusion"] = "failure"
+        self.blocked(protected=True)
+        self.rules_only(14)
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=True), 10)
+        # A dismissed approval fails the review-event check after that pass.
+        dismissed = self.add_run(15, RULES, ("enforce-rules",))
+        with patch.dict(dismissed, conclusion="failure"), patch.dict(self.jobs[15][0], conclusion="failure"):
+            self.blocked(protected=True)
+
     def test_latest_review_must_have_its_own_green_rules_job(self):
         self.add_run(12, RULES, ("enforce-rules",))
         latest = self.add_run(13, RULES, ("enforce-rules",))

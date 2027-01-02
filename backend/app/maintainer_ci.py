@@ -68,6 +68,7 @@ def _jobs(run, check):
 
 def _lobby(binding, protected):
     waiting = 0
+    rules_passed = False
     # Body/title edits recheck rules only. Never piece together a full run
     # from multiple attempts or look past a failed or in-progress full run.
     # Every edit adds a run, so search the whole page that _runs verified.
@@ -79,11 +80,16 @@ def _lobby(binding, protected):
         if not _FULL <= jobs.keys():
             raise review.DistributedReviewError("Missing required jobs: " + ", ".join(sorted(_FULL - jobs.keys())))
         if (protected and run.get("conclusion") == "failure" and jobs["enforce-rules"] == "failure"):
-            # A later review-event checker must revalidate the same rules.
+            # A later checker must revalidate the same rules: either a newer
+            # Lobby run that passed them, such as one started by a corrected
+            # description, or a review-event run. Runs are read newest first.
             # Other rule failures remain red on that check.
-            waiting = max(waiting, run["id"])
+            if not rules_passed:
+                waiting = max(waiting, run["id"])
         elif run.get("conclusion") != "success" or jobs["enforce-rules"] != "success":
             raise review.DistributedReviewError("Current-head Lobby startup rules failed.")
+        else:
+            rules_passed = True
         del jobs["enforce-rules"]
         if all(jobs[name] == "skipped" for name in _FULL - {"enforce-rules"}):
             if any(result != "skipped" or name not in _FULL | review.OPTIONAL_SKIPPED
