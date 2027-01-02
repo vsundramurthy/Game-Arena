@@ -4,7 +4,7 @@ import unittest
 
 from fastapi import HTTPException
 
-from app.agent_sandbox.recovery import Recovery
+from app.agent_sandbox.recovery import NO_EDIT, Recovery
 
 
 class RecoveryTest(unittest.TestCase):
@@ -20,6 +20,21 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn("git_status", body["next_action"])
         with self.assertRaises(HTTPException):
             self.run_state.failure("git_push", {}, denied, mutating=True)
+
+    def test_only_a_known_no_write_edit_is_recoverable(self):
+        args = {"path": "a.py", "old_text": "x", "content": "y"}
+        body = json.loads(self.run_state.failure("files_write", args, HTTPException(409, NO_EDIT), mutating=True))
+        self.assertTrue(body["recoverable"])
+        self.assertEqual(body["code"], "no_match")
+        self.assertIn("files_read", body["next_action"])
+        with self.assertRaises(HTTPException):
+            self.run_state.before("files_write", args)
+        for name, exc in (("files_write", HTTPException(409, "Disk state changed.")),
+                          ("files_write", OSError("disk full")),
+                          ("git_push", HTTPException(409, NO_EDIT))):
+            with self.subTest(name=name, exc=exc), self.assertRaises(HTTPException) as caught:
+                Recovery().failure(name, args, exc, mutating=True)
+            self.assertIn("unknown", caught.exception.detail)
 
     def test_failure_is_scoped_and_redacted(self):
         for name, exc, code in (

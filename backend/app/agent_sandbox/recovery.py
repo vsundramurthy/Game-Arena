@@ -31,6 +31,8 @@ _CLAIM = {
     "An active, unexpired claim without pending actions is required.",
     "Finish or release the current claim first.", "Game Arena did not grant a fresh claim.",
 }
+# Raised by a targeted files_write before anything is written.
+NO_EDIT = "No edit made. Read the file and match exactly one fragment."
 
 
 def _diagnostics(output):
@@ -85,6 +87,9 @@ class Recovery:
         if name in {"git_checkout_pr", "git_branch"} and detail == "Commit local edits before changing branches.":
             return self._result(name, args, "dirty_workspace", "Local edits prevent switching branches.",
                                 "Inspect git_status and git_diff. Preserve edits and use a separate clean workspace.")
+        if name == "files_write" and status == 409 and detail == NO_EDIT:
+            return self._result(name, args, "no_match", NO_EDIT,
+                                "Use files_read and copy old_text that occurs exactly once.")
         if not mutating and name == "files_search" and detail == "Use one literal search string of 1–256 characters.":
             return self._result(name, args, "invalid_input", detail, "Shorten the query and search again.", error=detail)
         if not mutating and name.startswith("arena__") and detail.startswith("Game Arena rejected "):

@@ -12,6 +12,7 @@ import signal
 import tempfile
 
 from fastapi import HTTPException
+from app.agent_sandbox.recovery import NO_EDIT
 from app.gateway_inference import ToolDefinition
 
 REPO = "Jayesh-Gaming-World/Game-Arena"
@@ -31,6 +32,7 @@ SECRET = re.compile(r"(^|/)(?:\.env[^/]*|\.git|\.ssh|\.aws|\.config|\.npmrc|\.ne
                     r"\.openclaw|node_modules|\.venv|__pycache__|credentials[^/]*|id_rsa|id_ed25519|"
                     r"[^/]*\.(?:env|pem|key|keystore|p12|pfx|db|sqlite3?))(/|$)", re.I)
 SHA = re.compile("[a-f0-9]{40}")
+NEWLINE = r"(?:\r\n?|(?<!\r)\n)"
 LIMIT = 20000
 
 
@@ -463,10 +465,15 @@ class Workspace:
                     source = data.decode("utf-8")
                 except UnicodeError:
                     raise HTTPException(422, "Select UTF-8 source.") from None
-                start = source.find(old)
-                if start < 0 or source.find(old, start + 1) >= 0:
-                    raise HTTPException(409, "No edit made. Read the file and match exactly one fragment.")
-                content = source[:start] + content + source[start+len(old):]
+                # files_read shows every line ending as LF, so match any ending and keep the file's own.
+                fragment = re.compile(NEWLINE.join(map(re.escape, re.split(NEWLINE, old))))
+                match = fragment.search(source)
+                if not match or fragment.search(source, match.start() + 1):
+                    raise HTTPException(409, NO_EDIT)
+                ending = re.search(NEWLINE, match[0]) or re.search(NEWLINE, source)
+                if ending and "\r" not in content:
+                    content = content.replace("\n", ending[0])
+                content = source[:match.start()] + content + source[match.end():]
             require(len(content.encode()) <= 256000, "Write at most 256 KB per file.")
             file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile("w", encoding="utf8", dir=file.parent, delete=False) as f:

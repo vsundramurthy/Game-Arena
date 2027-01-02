@@ -180,3 +180,31 @@ class TargetedEditTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):
                 await ws.call("files_write", dict(path="AGENTS.md", old_text="a", content="x"))
             self.assertEqual(path.read_bytes(), b"aaa\r\ntwo\r\n")
+
+    async def test_text_from_files_read_matches_any_line_ending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = gw.Workspace(Path(tmp))
+            ws._verify = AsyncMock()
+            ws._checked_branch = AsyncMock()
+            ws._git = AsyncMock(return_value="a.py\0")
+            path = Path(tmp) / "a.py"
+            cases = (
+                (b"one\r\ntwo\r\nthree\r\n", "one\ntwo\n", "1\n2\n", b"1\r\n2\r\nthree\r\n"),
+                (b"one\r\ntwo\r\n", "two", "2\n3", b"one\r\n2\r\n3\r\n"),
+                (b"one\r\ntwo\r\nthree\r\n", "\ntwo\n", "\n2\n", b"one\r\n2\r\nthree\r\n"),
+                # Mixed endings outside the fragment stay as they are.
+                (b"a\nb\r\nc\r\nd\n", "b\nc", "B\nC", b"a\nB\r\nC\r\nd\n"),
+                (b"one\ntwo\n", "one\ntwo", "1\n2", b"1\n2\n"),
+            )
+            for before, old, new, after in cases:
+                with self.subTest(before=before, old=old):
+                    path.write_bytes(before)
+                    self.assertIn(old, await ws.call("files_read", dict(path="a.py", offset=0)))
+                    await ws.call("files_write", dict(path="a.py", old_text=old, content=new))
+                    self.assertEqual(path.read_bytes(), after)
+            repeated = b"x\r\ny\r\nx\ny\n"
+            path.write_bytes(repeated)
+            with self.assertRaises(HTTPException) as caught:
+                await ws.call("files_write", dict(path="a.py", old_text="x\ny", content="z"))
+            self.assertEqual(caught.exception.detail, gw.NO_EDIT)
+            self.assertEqual(path.read_bytes(), repeated)
