@@ -11,7 +11,7 @@
 import { pathToFileURL } from "node:url";
 import { parseLifecycleOwner } from "./check_pr_rules.mjs";
 import { ciProblems, HOLD_LABELS, readAll } from "./app-merge-gate.mjs";
-import { isMergeAppDrivingAgentIndependent, MERGE_APP_LOGIN, MERGE_APP_OWNER_LOGIN } from "./review_verdict.mjs";
+import { isMergeAppDrivingAgentIndependent, MERGE_APP_LOGIN, MERGE_APP_OWNER_LOGIN, reviewedHead } from "./review_verdict.mjs";
 
 // Keep in step with "Dedicated review and merge GitHub App" in AGENTS.md.
 export const APP_REVIEW_DRIVERS = {
@@ -61,9 +61,11 @@ export function evaluateAppReviewGate({
     reasons.push("The driving agent cannot review its own work.");
   }
 
+  // Only a moved approval is ignored: change requests and dismissals count as the verdict reader counts them.
   const decisive = reviews
     .filter((r) => lower(r?.user?.login) === MERGE_APP_LOGIN && lower(r?.commit_id) === head &&
-      ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r?.state))
+      ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r?.state) &&
+      (r.state !== "APPROVED" || reviewedHead(r) === head))
     .sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)) || a.id - b.id);
   if (decisive.length && decisive.at(-1).state === STATES[verdict]) {
     reasons.push("The App already gave this verdict on this head.");
