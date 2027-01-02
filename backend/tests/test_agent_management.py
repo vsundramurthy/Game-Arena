@@ -34,7 +34,7 @@ def management_db(disposable_database):
             connection.execute("""INSERT INTO approved_contributors(github_login,github_login_lower,role,status,added_by)
                                 VALUES (%s,%s,%s,'active','test')""",(identity.login,identity.login,role))
     try:
-        agents = {identity.login: agent_work.dispatch("register_agent",{**ACTOR,**CHECKS},identity)["agent"]
+        agents = {identity.login: agent_work.dispatch("register_agent",{**ACTOR,**CHECKS,"checks_messages":True},identity)["agent"]
                   for identity in (OWNER,CONTRIBUTOR)}
         yield agents
     finally:
