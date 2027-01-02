@@ -98,57 +98,97 @@ async def propose(workspace, job, prepare):
         raise ShadowUnavailable("The PR head changed during the review. Submit a fresh request.")
     if not text.strip():
         raise ShadowUnavailable("Luna did not return findings.")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ShadowUnavailable("Luna returned invalid result text.") from None
+    if "\x00" in text:
+        raise ShadowUnavailable("Luna returned invalid result text.")
     return head, text
 
 
-async def complete(session, workspace, job, prepare):
+async def complete(session, workspace, job, prepare, publish=None):
     proof = {key: job[key] for key in ("request_id", "lease_token")}
     try:
         async with asyncio.timeout(WORK_TIMEOUT):
             head, result = await propose(workspace, job, prepare)
     except ShadowUnavailable as exc:
-        await rpc(session, "finish_shadow", **proof, outcome="blocked", result=str(exc))
+        outcome = dict(outcome="blocked", result=str(exc))
     except (TimeoutError, HTTPException, GatewayAuthError, GatewayInferenceError, ValueError, KeyError, TypeError):
-        await rpc(session, "finish_shadow", **proof, outcome="blocked",
-                  result="The gateway could not complete this review. Check PR access and Luna availability.")
+        outcome = dict(outcome="blocked",
+                       result="The gateway could not complete this review. Check PR access and Luna availability.")
     else:
-        await rpc(session, "finish_shadow", **proof, outcome="completed", head_sha=head, result=result)
+        outcome = dict(outcome="completed", head_sha=head, result=result)
+    try:
+        if publish is None:
+            await rpc(session, "finish_shadow", **proof, **outcome)
+        else:
+            await publish(**proof, **outcome)
+    except (HTTPException, httpx.HTTPError, ShadowUnavailable, TimeoutError):
+        log.warning("Could not return one private shadow result. Its lease will expire.")
+
+
+async def publish_result(router, first_row, first_session, account_id, deadline, **result):
+    row, session = first_row, first_session
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            async with asyncio.timeout_at(deadline):
+                if session is None or router.tools.rows.get("arena") is not row or row["expires"] <= time.time():
+                    row, session, _ = await router.tools.session("arena")
+                    if session.url != _ARENA + "/mcp" or not row.get("write"):
+                        raise ShadowUnavailable("The production bridge connection changed.")
+                    identity = await rpc(session, "who_am_i")
+                    if identity.get("id") != account_id:
+                        raise ShadowUnavailable("The account changed before returning the private result.")
+                await rpc(session, "finish_shadow", **result)
+                return
+        except (HTTPException, httpx.HTTPError):
+            session = None
+            await asyncio.sleep(2)
+    raise ShadowUnavailable("The result could not be delivered before its lease expired.")
 
 
 async def serve_shadow_bridge(router, prepare):
     retry = 2
     worker_id = secrets.token_hex(16)
     required = {"claim_shadow", "finish_shadow", "heartbeat_shadow_gateway"}
-    while True:
-        try:
-            row, session, tools = await router.tools.session("arena")
-            if session.url != _ARENA + "/mcp" or not row.get("write"):
-                raise ShadowUnavailable("Use an authorized production Game Arena connection.")
-            if not required <= {tool.get("name") for tool in tools}:
-                raise ShadowUnavailable("The production MCP does not advertise shadow tools.")
-            workspace = router.agents.workspace(ACTOR)
-            identity = await workspace.identity()
-            result = await rpc(session, "who_am_i")
-            if not identity.get("login") or result.get("github_user", "").casefold() != identity["login"].casefold():
-                raise ShadowUnavailable("The gateway workspace and MCP must use the same GitHub account.")
-            probe = await prepare(MODEL, "Check Luna availability.")
-            await probe.aclose()
-            await serve_session(router, row, session, workspace, prepare, worker_id)
-            retry = 2
-        except (HTTPException, httpx.HTTPError, GatewayAuthError, GatewayInferenceError, ValueError, KeyError, TypeError):
-            log.info("Private shadow bridge unavailable. Reconnecting in %s seconds.", retry)
-            await asyncio.sleep(retry)
-            retry = min(retry * 2, 60)
-
-
-async def serve_session(router, row, session, workspace, prepare, worker_id):
     jobs = set()
+    try:
+        while True:
+            try:
+                row, session, tools = await router.tools.session("arena")
+                if session.url != _ARENA + "/mcp" or not row.get("write"):
+                    raise ShadowUnavailable("Use an authorized production Game Arena connection.")
+                if not required <= {tool.get("name") for tool in tools}:
+                    raise ShadowUnavailable("The production MCP does not advertise shadow tools.")
+                workspace = router.agents.workspace(ACTOR)
+                identity = await workspace.identity()
+                result = await rpc(session, "who_am_i")
+                if (not result.get("id") or not identity.get("login")
+                        or result.get("github_user", "").casefold() != identity["login"].casefold()):
+                    raise ShadowUnavailable("The gateway workspace and MCP must use the same GitHub account.")
+                probe = await prepare(MODEL, "Check Luna availability.")
+                await probe.aclose()
+                await serve_session(router, row, session, workspace, prepare, worker_id, jobs, result["id"])
+                retry = 2
+            except (HTTPException, httpx.HTTPError, GatewayAuthError, GatewayInferenceError, ValueError, KeyError, TypeError):
+                log.info("Private shadow bridge unavailable. Reconnecting in %s seconds.", retry)
+                await asyncio.sleep(retry)
+                retry = min(retry * 2, 60)
+    finally:
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+
+async def serve_session(router, row, session, workspace, prepare, worker_id, jobs, account_id):
     try:
         while router.tools.rows.get("arena") is row and row["expires"] > time.time() + 60:
             for task in tuple(jobs):
                 if task.done():
                     jobs.remove(task)
-                    task.result()
+                    if not task.cancelled() and task.exception() is not None:
+                        log.warning("One private shadow task failed.")
             await rpc(session, "heartbeat_shadow_gateway", worker_id=worker_id, online=True)
             if len(jobs) >= MAX_CONCURRENT:
                 await asyncio.wait(jobs, timeout=15, return_when=asyncio.FIRST_COMPLETED)
@@ -159,14 +199,14 @@ async def serve_session(router, row, session, workspace, prepare, worker_id):
             if router.tools.rows.get("arena") is not row:
                 continue
             while len(jobs) < MAX_CONCURRENT and router.tools.rows.get("arena") is row:
+                deadline = asyncio.get_running_loop().time() + 170
                 job = (await rpc(session, "claim_shadow")).get("job")
                 if not job:
                     break
-                jobs.add(asyncio.create_task(complete(session, workspace, job, prepare)))
+                async def publish(*, deadline=deadline, **result):
+                    await publish_result(router, row, session, account_id, deadline, **result)
+                jobs.add(asyncio.create_task(complete(session, workspace, job, prepare, publish)))
     finally:
-        for task in jobs:
-            task.cancel()
-        await asyncio.gather(*jobs, return_exceptions=True)
         try:
             async with asyncio.timeout(4):
                 await rpc(session, "heartbeat_shadow_gateway", worker_id=worker_id, online=False)

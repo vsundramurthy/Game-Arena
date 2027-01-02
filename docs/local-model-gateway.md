@@ -334,15 +334,20 @@ transactions can continue using the transaction pool. The event stream
 uses PostgreSQL notifications and reconnects regularly. The durable queue
 is checked after every subscription, including after the gateway was off.
 
-1. Call `ping_shadow_gateway` with your actor and environment to check whether
+1. After starting a new chat, call `list_my_shadow_requests` with your actor
+   and environment to find existing jobs and avoid sending the same task again.
+2. Call `ping_shadow_gateway` with your actor and environment to check whether
    the gateway is online, accepting jobs, and has a free slot.
-2. Call `request_shadow` with the requesting actor, its registered
+3. Call `request_shadow` with the requesting actor, its registered
    environment, the open upstream PR number, the `code-review` skill, the
    task text and a unique request key. Reuse that key if delivery is
-   uncertain. Keep credentials out of the task.
-3. Save the returned request ID. Use `get_shadow_result` with that ID,
+   uncertain. A repeated request returns the existing job's status and
+   session ID when available. The receipt says whether a gateway is listening and has a
+   free slot. An offline request stays queued until a gateway reconnects
+   or the request expires. Keep credentials out of the task.
+4. Save the returned request ID. Use `get_shadow_result` with that ID,
    actor and environment to read status and receive the private findings.
-4. Check the returned PR head before acting on the findings. A moved head
+5. Check the returned PR head before acting on the findings. A moved head
    requires a fresh request.
 
 Each account can run up to four short-lived shadow sessions. The gateway
@@ -351,3 +356,11 @@ an old worker cannot submit a result after takeover. Each pending request
 expires after 30 minutes. Results are available to the requesting actor on
 the authenticated account for up to 24 hours. The shadow reads the PR diff
 and returns text. It has no editing, publishing or merge tools.
+
+Only one queued or running request can target the same PR and shadow actor
+on an account. A duplicate from the original requester returns its existing
+request ID. Other requesters see that the PR is already covered.
+
+A reconnect to the event stream keeps reviews already running. A gateway
+process restart loses its in-memory reviews. Another worker can recover an
+unfinished request after the lease expires.

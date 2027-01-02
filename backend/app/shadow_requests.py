@@ -12,6 +12,10 @@ READY = """finished_at IS NULL AND created_at > now() - interval '30 minutes'
            AND attempts < 3 AND (lease_expires_at IS NULL OR lease_expires_at <= now())"""
 VISIBLE = "created_at > now() - interval '24 hours'"
 FIELDS = "request_id, requester, pr_number, skill, head_sha, outcome, result, finished_at, session_id"
+STATUS = """CASE WHEN finished_at IS NOT NULL THEN outcome
+            WHEN lease_expires_at > now() THEN 'running'
+            WHEN attempts >= 3 OR created_at <= now() - interval '30 minutes' THEN 'expired'
+            ELSE 'queued' END"""
 SHA = re.compile(r"[0-9a-f]{40}")
 TOKEN = re.compile(r"[0-9a-f]{48}")
 
@@ -23,6 +27,15 @@ class ShadowRequestError(ValueError):
 def require(condition, message):
     if not condition:
         raise ShadowRequestError(message)
+
+
+def _safe_text(value, label):
+    require(isinstance(value, str) and "\x00" not in value, f"{label} contains an invalid character.")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ShadowRequestError(f"{label} contains invalid Unicode.") from None
+    return value.strip()
 
 
 def init_shadow_requests():
@@ -107,8 +120,7 @@ def _heartbeat(conn, identity, args):
     return {"online": args["online"]}
 
 
-def _status(conn, identity, args):
-    _identity(conn, identity, args["actor"], args["environment"])
+def _gateway_status(conn, identity):
     row = conn.execute("""
         SELECT EXISTS (SELECT 1 FROM shadow_gateways WHERE account_id = %s AND expires_at > now()) AS online,
                (SELECT count(*) FROM shadow_requests WHERE account_id = %s
@@ -119,13 +131,36 @@ def _status(conn, identity, args):
             "capacity": MAX_CONCURRENT, "available_slots": slots}
 
 
+def _status(conn, identity, args):
+    _identity(conn, identity, args["actor"], args["environment"])
+    return _gateway_status(conn, identity)
+
+
+def _receipt(conn, identity, request_id, *, existing):
+    gateway = _gateway_status(conn, identity)
+    request = conn.execute(f"""
+        SELECT {STATUS} AS status, session_id FROM shadow_requests
+        WHERE request_id = %s AND account_id = %s
+    """, (request_id, identity.user_id)).fetchone()
+    if existing and request["status"] != "queued":
+        message = f"The existing request is {request['status']}. Use its request ID to check the result."
+    elif not gateway["online"]:
+        message = "No gateway is listening. The request is queued until a gateway reconnects or the request expires."
+    elif not gateway["accepting_jobs"]:
+        message = "The gateway is online and busy. The request is queued for a free slot."
+    else:
+        message = "The gateway is online and accepting jobs."
+    return {"request_id": request_id, **request, "existing": existing, "gateway": gateway, "message": message}
+
+
 def _create(conn, identity, args):
     actor, environment = args["actor"], args["environment"]
     _identity(conn, identity, actor, environment)
     require(actor != ACTOR, "Choose a requesting actor other than the shadow.")
     number, skill, task, key = (args[k] for k in ("pr_number", "skill", "request", "request_key"))
-    task = task.strip()
-    require(task and skill in SKILLS, "Provide a supported skill and a nonempty request.")
+    task = _safe_text(task, "The request")
+    key = _safe_text(key, "The request key")
+    require(task and key and skill in SKILLS, "Provide a supported skill, request key and nonempty request.")
     conn.execute("SELECT pg_advisory_xact_lock(hashtext('arena_shadow'), hashtext(%s))", (identity.user_id,))
     conn.execute("DELETE FROM shadow_requests WHERE account_id = %s AND NOT (" + VISIBLE + ")", (identity.user_id,))
     old = conn.execute("""
@@ -135,7 +170,18 @@ def _create(conn, identity, args):
     if old:
         require((old["pr_number"], old["skill"], old["request"]) == (number, skill, task),
                 "Use a fresh request key for a different request.")
-        return {"request_id": old["request_id"]}
+        return _receipt(conn, identity, old["request_id"], existing=True)
+    # ChatGPT is the only shadow target. Serialize by account above so two
+    # requests for the same PR and target cannot both enter the queue.
+    active = conn.execute("""
+        SELECT request_id, requester FROM shadow_requests WHERE account_id = %s AND pr_number = %s
+          AND finished_at IS NULL AND (lease_expires_at > now()
+            OR (created_at > now() - interval '30 minutes' AND attempts < 3))
+        ORDER BY request_id LIMIT 1
+    """, (identity.user_id, number)).fetchone()
+    if active:
+        require(active["requester"] == actor, "This PR already has an active ChatGPT shadow on your account.")
+        return _receipt(conn, identity, active["request_id"], existing=True)
     counts = conn.execute("""
         SELECT count(*) AS total, count(*) FILTER (
           WHERE finished_at IS NULL AND created_at > now() - interval '30 minutes'
@@ -147,20 +193,27 @@ def _create(conn, identity, args):
         VALUES (%s,%s,%s,%s,%s,%s) RETURNING request_id
     """, (identity.user_id, actor, key, number, skill, task)).fetchone()
     conn.execute("SELECT pg_notify(%s, '')", (CHANNEL,))
-    return row
+    return _receipt(conn, identity, row["request_id"], existing=False)
 
 
 def _read(conn, identity, args):
     _identity(conn, identity, args["actor"], args["environment"])
     row = conn.execute(f"""
-        SELECT {FIELDS}, CASE WHEN finished_at IS NOT NULL THEN outcome
-            WHEN lease_expires_at > now() THEN 'running'
-            WHEN attempts >= 3 OR created_at <= now() - interval '30 minutes' THEN 'expired'
-            ELSE 'queued' END AS status
+        SELECT {FIELDS}, {STATUS} AS status
         FROM shadow_requests WHERE account_id = %s AND requester = %s AND request_id = %s AND {VISIBLE}
     """, (identity.user_id, args["actor"], args["request_id"])).fetchone()
     require(row is not None, "Private shadow request not found.")
     return {**row, "actor": ACTOR, "model": MODEL, "mode": "shadow"}
+
+
+def _list(conn, identity, args):
+    _identity(conn, identity, args["actor"], args["environment"])
+    rows = conn.execute(f"""
+        SELECT request_id, request_key, pr_number, skill, request, session_id, created_at, {STATUS} AS status
+        FROM shadow_requests WHERE account_id = %s AND requester = %s AND {VISIBLE}
+        ORDER BY created_at DESC, request_id DESC LIMIT 30
+    """, (identity.user_id, args["actor"])).fetchall()
+    return {"requests": rows}
 
 
 def _claim(conn, identity):
@@ -182,7 +235,8 @@ def _claim(conn, identity):
 
 def _finish(conn, identity, args):
     _identity(conn, identity, ACTOR, "local")
-    head, outcome, result = args.get("head_sha"), args["outcome"], args["result"].strip()
+    head, outcome = args.get("head_sha"), args["outcome"]
+    result = _safe_text(args["result"], "The result")
     require(TOKEN.fullmatch(args["lease_token"]) and result and
             (head is None and outcome == "blocked" or head is not None and SHA.fullmatch(head)),
             "Invalid shadow result.")
@@ -204,6 +258,8 @@ def dispatch(name, args, identity):
             return _create(conn, identity, args)
         if name == "get_shadow_result":
             return _read(conn, identity, args)
+        if name == "list_my_shadow_requests":
+            return _list(conn, identity, args)
         if name == "claim_shadow":
             return _claim(conn, identity)
         if name == "finish_shadow":
@@ -228,6 +284,7 @@ TOOLS = {
         "request_key": string(100),
     }),
     "get_shadow_result": ("Read your private shadow result", {**_CALLER, "request_id": _ID}),
+    "list_my_shadow_requests": ("List private shadow requests for your registered actor", _CALLER),
     "ping_shadow_gateway": ("Check whether your Luna gateway is online and accepting shadow jobs", _CALLER),
     "heartbeat_shadow_gateway": ("Report a live gateway worker to your private shadow queue", {
         "worker_id": string(32), "online": {"type": "boolean"},
