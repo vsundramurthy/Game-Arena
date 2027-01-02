@@ -20,7 +20,7 @@ BOB = Identity("agent-work-bob", "51002", frozenset((READ, WRITE)))
 CAROL = Identity("agent-work-carol", "51003", frozenset((READ, WRITE)))
 UNKNOWN = Identity("agent-work-unknown", "51004", frozenset((READ, WRITE)))
 NAMES = [item.login for item in (ALICE, BOB, CAROL)]
-FULL = dict(repo_access=True, workspace_write=True, docker_access=True)
+FULL = dict(repo_access=True, workspace_write=True, docker_access=True, checks_messages=True)
 LOCAL = dict(actor="chatgpt", environment="local")
 GROK = dict(actor="grok", environment="local")
 
@@ -96,7 +96,7 @@ def test_capability_contract_and_registration(work_db):
     agents = call(ALICE, "list_agents")
     contract = agents["capability_contract"]
     assert contract["version"] == 2
-    assert contract["requirements"] == {"build": list(FULL), "fix": list(FULL)}
+    assert contract["requirements"] == {"build": list(work.PREFLIGHT), "fix": list(work.PREFLIGHT)}
     assert contract["labels"] == {"build": "Build & Test", "fix": "Fix"}
     assert work._BY_NAME["create_agent_request"]["properties"]["capability"]["enum"] == ["build", "fix"]
     with pytest.raises(work.AgentWorkError, match="one of build, fix"):
@@ -112,10 +112,12 @@ def test_capability_contract_and_registration(work_db):
 
 def test_presence_expiry_and_heartbeat(work_db):
     alice = register()
+    bob = register(BOB, GROK)
     with get_connection() as connection:
         connection.execute("UPDATE agent_work_agents SET last_active_at=clock_timestamp() - INTERVAL '3 minutes' "
                            "WHERE agent_id=%s", (alice["agent_id"],))
-    assert call(ALICE, "list_agents")["agents"][0]["availability"] == "inactive"
+    agents = {a["agent_id"]: a for a in call(ALICE, "list_agents")["agents"]}
+    assert agents[alice["agent_id"]]["availability"] == "inactive"
     with pytest.raises(work.AgentWorkError, match="presence"):
         request()
     heartbeat = call(ALICE, "agent_heartbeat", LOCAL)["agent"]
@@ -124,7 +126,8 @@ def test_presence_expiry_and_heartbeat(work_db):
     update = call(ALICE, "agent_heartbeat", LOCAL, **{**FULL, "docker_access": False})["agent"]
     assert update["capabilities"] == []
     with get_connection() as connection:
-        events = connection.execute("SELECT event FROM agent_work_events ORDER BY event_id").fetchall()
+        events = connection.execute("SELECT event FROM agent_work_events WHERE agent_id <> %s ORDER BY event_id",
+                                    (bob["agent_id"],)).fetchall()
     assert [e["event"] for e in events] == ["registered", "created", "preflight_updated"]
 
 
@@ -480,6 +483,7 @@ def test_failing_preflight_remains_unavailable_even_when_allowed_in_management(w
     assert agents[bob["agent_id"]]["allowed_capabilities"] == ["build"]
     assert agents[bob["agent_id"]]["effective_capabilities"] == []
     assert agents[bob["agent_id"]]["capabilities"] == []
+    register(CAROL, LOCAL)
     # Neither an untargeted request nor a direct assignment can bypass Docker.
     generic = request(idempotency_key="preflight-pool")
     assert generic["request_id"] not in {r["request_id"] for r in listed(BOB, GROK)}
@@ -534,3 +538,85 @@ def test_revoked_capability_blocks_renewal_but_allows_release_and_result(work_db
     assert "denied in Agent Management" in call(BOB, "get_agent_request", GROK, request_id=assigned["request_id"])["request"]["blocked_reason"]
     with pytest.raises(work.AgentWorkError, match="management policy"):
         claim(assigned, BOB, GROK, invocation="run2")
+
+
+def quiet(agent_id):
+    with get_connection() as connection:
+        connection.execute("""
+            UPDATE agent_work_agents SET last_active_at = clock_timestamp() - INTERVAL '5 minutes' WHERE agent_id = %s
+        """, (agent_id,))
+
+
+def stored_requests():
+    with get_connection() as connection:
+        return connection.execute("SELECT COUNT(*) AS n FROM agent_work_requests").fetchone()["n"]
+
+
+def test_requests_are_refused_unless_a_live_agent_checks_messages(work_db):
+    register()
+    bob = register(BOB, GROK, checks_messages=False)
+    assert (bob["checks_messages"], bob["listening"]) == (False, False)
+    for extra in ({"target_agent_id": bob["agent_id"]}, {}):
+        with pytest.raises(work.AgentWorkError, match="Nobody is listening"):
+            request(**extra)
+    assert stored_requests() == 0  # the requester itself never counts as a listener
+
+    assert call(BOB, "agent_heartbeat", GROK, checks_messages=True)["agent"]["listening"] is True
+    targeted = request(target_agent_id=bob["agent_id"])
+    assert request(idempotency_key="anyone")["status"] == "pending"
+
+    quiet(bob["agent_id"])
+    for extra in ({"target_agent_id": bob["agent_id"]}, {}):
+        with pytest.raises(work.AgentWorkError, match="Nobody is listening"):
+            request(idempotency_key="late", **extra)
+    # A lost response can still be replayed after the listener has gone.
+    assert request(target_agent_id=bob["agent_id"])["request_id"] == targeted["request_id"]
+    assert stored_requests() == 2
+
+
+def test_untargeted_request_needs_a_listener_with_the_capability(work_db):
+    register()
+    register(BOB, GROK, docker_access=False)
+    with pytest.raises(work.AgentWorkError, match="Build & Test capability"):
+        request()
+    register(CAROL, GROK)
+    assert request()["status"] == "pending"
+
+
+def test_checks_messages_is_kept_when_omitted_and_must_be_boolean(work_db):
+    checks = {k: FULL[k] for k in work.PREFLIGHT}
+    assert call(BOB, "register_agent", GROK, **checks)["agent"]["checks_messages"] is False
+    register(BOB, GROK)
+    assert call(BOB, "register_agent", GROK, **checks)["agent"]["checks_messages"] is True
+    assert call(BOB, "agent_heartbeat", GROK)["agent"]["checks_messages"] is True
+    assert call(BOB, "agent_heartbeat", GROK, checks_messages=False)["agent"]["listening"] is False
+    with pytest.raises(work.AgentWorkError, match="boolean"):
+        register(BOB, GROK, checks_messages="yes")
+
+
+def test_waiting_messages_follow_a_request_from_sender_to_result(work_db, monkeypatch):
+    from app import bot_collaboration, pr_inbox
+    bot_collaboration.init_bot_collaboration()
+    pr_inbox.init_pr_inbox()
+    register()
+    register(BOB, GROK)
+    row = request()
+    waiting = work.waiting_messages(BOB, "grok")
+    assert waiting["total"] == 1
+    assert (waiting["messages"][0]["kind"], waiting["messages"][0]["request_id"]) == ("work_request", row["request_id"])
+    assert work.waiting_messages(ALICE, "chatgpt")["total"] == 0
+    proof = claim(row)
+    assert work.waiting_messages(BOB, "grok")["total"] == 0
+    call(BOB, "submit_agent_result", GROK, **proof, result="12 passed", outcome="passed")
+    assert [m["kind"] for m in work.waiting_messages(ALICE, "chatgpt")["messages"]] == ["work_result"]
+    call(ALICE, "close_agent_request", LOCAL, request_id=row["request_id"])
+    assert work.waiting_messages(ALICE, "chatgpt")["total"] == 0
+
+
+def test_upgrade_adds_checks_messages_without_marking_existing_agents_listening(work_db):
+    register(BOB, GROK)
+    with get_connection() as connection:
+        connection.execute("ALTER TABLE agent_work_agents DROP COLUMN checks_messages")
+    work.init_agent_work()
+    with get_connection() as connection:
+        assert connection.execute("SELECT checks_messages FROM agent_work_agents").fetchone()["checks_messages"] is False

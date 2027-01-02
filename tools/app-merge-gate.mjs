@@ -36,8 +36,11 @@ import { shadowReviewVerdict, isMergeAppDrivingAgentIndependent, MERGE_APP_LOGIN
 export function mergeSubject(pr) {
   const feedback = trailingTitleFeedbackId(pr.title);
   const label = `PR #${pr.number}`;
-  return Number.isSafeInteger(feedback) && feedback > 0
-    ? `(${label}) (Feedback #${feedback})` : label;
+  if (!Number.isSafeInteger(feedback) || feedback <= 0) return label;
+  // The trailing suffix identifies the feedback and is already included below.
+  const title = String(pr.title).trim();
+  const summary = title.slice(0, title.lastIndexOf("(")).trimEnd();
+  return [summary, `(${label})`, `(Feedback #${feedback})`].filter(Boolean).join(" ");
 }
 
 export const MANDATORY_CHECKS = ["enforce-rules", "security", "game-performance", "watchdog"];

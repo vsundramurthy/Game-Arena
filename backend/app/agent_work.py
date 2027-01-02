@@ -12,14 +12,12 @@ import json
 import re
 from typing import Any
 
+from app.agent_capabilities import CAPABILITIES, CAPABILITY_LABELS, PREFLIGHT, REQUIREMENTS, detected_capabilities
 from app.contributors import GITHUB_LOGIN_RE
 from app.db import get_connection
 from app.mcp_oauth import Identity, WRITE
 
-CAPABILITY_LABELS = {"build": "Build & Test", "fix": "Fix"}
-CAPABILITIES = tuple(CAPABILITY_LABELS)
 ENVIRONMENTS = ("local", "cloud")
-PREFLIGHT = ("repo_access", "workspace_write", "docker_access")
 CAPABILITY_CONTRACT = {
     "version": 2,
     "labels": CAPABILITY_LABELS,
@@ -28,11 +26,16 @@ CAPABILITY_CONTRACT = {
         "workspace_write": "Create and remove a probe file in an isolated writable workspace.",
         "docker_access": "Verify access to the Docker daemon; verify isolated test resources before executing work.",
     },
-    "requirements": {name: list(PREFLIGHT) for name in CAPABILITIES},
+    "requirements": {name: list(checks) for name, checks in REQUIREMENTS.items()},
     "attestation": "Client-reported preflight; not a server-verified runtime or ownership grant.",
 }
 PRESENCE_TTL = timedelta(minutes=3)
 LEASE_TTL = timedelta(minutes=10)
+MAX_WAITING = 10
+NOBODY_LISTENING = (
+    "Nobody is listening: {why}. Nothing was sent. "
+    "Use list_agents to find an agent with listening true, or try again later."
+)
 MAX_ID = 2_147_483_647
 MAX_GENERATION = 9_223_372_036_854_775_807
 MAX_LIST = 200
@@ -78,9 +81,19 @@ def init_agent_work() -> None:
                 created_at TIMESTAMPTZ NOT NULL,
                 last_active_at TIMESTAMPTZ NOT NULL,
                 preflight_checked_at TIMESTAMPTZ NOT NULL,
+                checks_messages BOOLEAN NOT NULL DEFAULT FALSE,
                 UNIQUE(github_user_id, actor, environment)
             )
         """)
+        # Skip the exclusive ALTER lock once the column exists.
+        if not connection.execute("""
+            SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+              AND table_name = 'agent_work_agents' AND column_name = 'checks_messages'
+        """).fetchone():
+            connection.execute("""
+                ALTER TABLE agent_work_agents
+                    ADD COLUMN IF NOT EXISTS checks_messages BOOLEAN NOT NULL DEFAULT FALSE
+            """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS agent_work_requests (
                 request_id BIGSERIAL PRIMARY KEY,
@@ -210,9 +223,7 @@ def _checks(arguments: dict, *, required: bool) -> dict | None:
 
 def capabilities_for(checks: dict) -> list[str]:
     """Derive the contract on the server; no caller-supplied capability list."""
-    return [name for name in CAPABILITIES if all(
-        checks.get(check) is True for check in CAPABILITY_CONTRACT["requirements"][name]
-    )]
+    return detected_capabilities(checks)
 
 
 def _authorize(connection, identity: Identity, *, lock=True) -> None:
@@ -254,6 +265,43 @@ def _agent_by_id(connection, agent_id: int) -> dict | None:
 
 def _is_active(row: dict, now: datetime) -> bool:
     return row["last_active_at"] > now - PRESENCE_TTL
+
+
+def _is_listening(row: dict, now: datetime) -> bool:
+    """Live now, and declared a routine that checks for messages."""
+    return row["checks_messages"] and _is_active(row, now)
+
+
+def _checks_messages(arguments: dict, previous: dict | None) -> bool:
+    # Omitted keeps the stored answer, so older clients never lose or gain it.
+    if "checks_messages" not in arguments:
+        return bool(previous and previous["checks_messages"])
+    if type(arguments["checks_messages"]) is not bool:
+        raise AgentWorkError("checks_messages must be a boolean.")
+    return arguments["checks_messages"]
+
+
+def _listening_rows(connection, now: datetime) -> list[dict]:
+    rows = connection.execute("""
+        SELECT a.*, c.role AS contributor_role FROM agent_work_agents a JOIN approved_contributors c
+            ON c.github_login_lower = a.login_lower AND c.status = 'active'
+            AND (c.mcp_github_user_id IS NULL OR c.mcp_github_user_id = a.github_user_id)
+        WHERE a.checks_messages AND a.last_active_at > %s ORDER BY a.agent_id
+    """, (now - PRESENCE_TTL,)).fetchall()
+    return [row for row in rows if _agent_policy(connection, row)["enabled"]]
+
+
+def require_listening_maintainer(connection, user_id: str, actor: str) -> None:
+    """Refuse a maintainer message unless another maintainer agent would see it."""
+    if not any(row["contributor_role"] == "owner" and (row["github_user_id"], row["actor"]) != (user_id, actor)
+               for row in _listening_rows(connection, _now(connection))):
+        raise AgentWorkError(NOBODY_LISTENING.format(why="no other maintainer agent is live and checking messages"))
+
+
+def require_listening_agent(connection, user_id: str, actor: str) -> None:
+    if not any((row["github_user_id"], row["actor"]) == (user_id, actor)
+               for row in _listening_rows(connection, _now(connection))):
+        raise AgentWorkError(NOBODY_LISTENING.format(why="the recipient agent is not live and checking messages"))
 
 
 def _live_claim(connection, agent_id: int, now: datetime) -> dict | None:
@@ -301,6 +349,8 @@ def _serialize_agent(row: dict, now: datetime, busy: bool, policy: dict) -> dict
                                         "enabled", "approved", "config_revision")},
         "availability": ("inactive" if not policy["approved"] or not _is_active(row, now)
                          else "busy" if busy or row["reported_busy"] else "available"),
+        "checks_messages": row["checks_messages"],
+        "listening": policy["approved"] and policy["enabled"] and _is_listening(row, now),
         "last_active_at": _iso(row["last_active_at"]),
         "preflight_checked_at": _iso(row["preflight_checked_at"]),
         "created_at": _iso(row["created_at"]),
@@ -410,16 +460,19 @@ def _register(connection, identity: Identity, arguments: dict, now: datetime) ->
     """, (identity.user_id, actor, env)).fetchone()
     row = connection.execute("""
         INSERT INTO agent_work_agents(github_user_id, login, login_lower, actor, environment,
-            repo_access, workspace_write, docker_access, reported_busy, created_at, last_active_at, preflight_checked_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            repo_access, workspace_write, docker_access, reported_busy, created_at, last_active_at,
+            preflight_checked_at, checks_messages)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (github_user_id, actor, environment) DO UPDATE SET
             login = EXCLUDED.login, login_lower = EXCLUDED.login_lower,
             repo_access = EXCLUDED.repo_access, workspace_write = EXCLUDED.workspace_write,
             docker_access = EXCLUDED.docker_access, reported_busy = EXCLUDED.reported_busy,
-            last_active_at = EXCLUDED.last_active_at, preflight_checked_at = EXCLUDED.preflight_checked_at
+            last_active_at = EXCLUDED.last_active_at, preflight_checked_at = EXCLUDED.preflight_checked_at,
+            checks_messages = EXCLUDED.checks_messages
         RETURNING *
     """, (identity.user_id, identity.login, identity.login.lower(), actor, env,
-          *(checks[k] for k in PREFLIGHT), reported_busy, now, now, now)).fetchone()
+          *(checks[k] for k in PREFLIGHT), reported_busy, now, now, now,
+          _checks_messages(arguments, previous))).fetchone()
     if previous is None or any(previous[k] != row[k] for k in (*PREFLIGHT, "login")):
         _event(connection, row["agent_id"], "registered" if previous is None else "preflight_updated",
                now, detail=json.dumps({**checks, "availability": "busy" if reported_busy else "available"}, sort_keys=True))
@@ -432,20 +485,21 @@ def _register(connection, identity: Identity, arguments: dict, now: datetime) ->
 
 def _heartbeat(connection, row: dict, arguments: dict, now: datetime) -> dict:
     checks = _checks(arguments, required=False)
+    checks_messages = _checks_messages(arguments, row)
     reported_busy = row["reported_busy"]
     if "availability" in arguments:
         reported_busy = _choice(arguments["availability"], ("available", "busy"), "availability") == "busy"
     if checks is None:
         updated = connection.execute("""
-            UPDATE agent_work_agents SET last_active_at = %s, reported_busy = %s
+            UPDATE agent_work_agents SET last_active_at = %s, reported_busy = %s, checks_messages = %s
             WHERE agent_id = %s RETURNING *
-        """, (now, reported_busy, row["agent_id"])).fetchone()
+        """, (now, reported_busy, checks_messages, row["agent_id"])).fetchone()
     else:
         updated = connection.execute("""
             UPDATE agent_work_agents SET repo_access = %s, workspace_write = %s, docker_access = %s,
-                last_active_at = %s, preflight_checked_at = %s, reported_busy = %s
+                last_active_at = %s, preflight_checked_at = %s, reported_busy = %s, checks_messages = %s
             WHERE agent_id = %s RETURNING *
-        """, (*(checks[k] for k in PREFLIGHT), now, now, reported_busy, row["agent_id"])).fetchone()
+        """, (*(checks[k] for k in PREFLIGHT), now, now, reported_busy, checks_messages, row["agent_id"])).fetchone()
         if any(row[k] != updated[k] for k in PREFLIGHT):
             _event(connection, row["agent_id"], "preflight_updated", now, detail=json.dumps(checks, sort_keys=True))
     if row["reported_busy"] != reported_busy:
@@ -576,6 +630,13 @@ def _open(connection, agent: dict, arguments: dict, now: datetime) -> dict:
                 f"Target must be another approved agent with effective {CAPABILITY_LABELS[values['capability']]} capability "
                 "(preflight passed and allowed in Agent Management)."
             )
+        if not _is_listening(target, now):
+            raise AgentWorkError(NOBODY_LISTENING.format(why="the target agent is not live and checking messages"))
+    elif not any(row["agent_id"] != agent["agent_id"]
+                 and values["capability"] in _agent_policy(connection, row)["effective_capabilities"]
+                 for row in _listening_rows(connection, now)):
+        raise AgentWorkError(NOBODY_LISTENING.format(
+            why=f"no other agent with {CAPABILITY_LABELS[values['capability']]} capability is live and checking messages"))
     outstanding = connection.execute("""
         SELECT COUNT(*) AS count FROM agent_work_requests WHERE requester_agent_id = %s AND status <> 'closed'
     """, (agent["agent_id"],)).fetchone()["count"]
@@ -715,6 +776,54 @@ def _close(connection, row: dict, agent: dict, now: datetime) -> dict:
     return {"request": _serialize_request(updated, now)}
 
 
+def waiting_messages(identity: Identity, actor: str) -> dict:
+    """Messages waiting for this login and actor, newest first. Changes nothing."""
+    me = (identity.user_id, actor)
+    with get_connection() as connection:
+        now = _now(connection)
+        items = []
+        for agent in connection.execute("""
+            SELECT * FROM agent_work_agents WHERE github_user_id = %s AND actor = %s AND login_lower = %s
+        """, (*me, identity.login.lower())).fetchall():
+            for row in _list_requests(connection, agent, now, MAX_LIST):
+                if row["status"] == "pending" and row["requester_agent_id"] != agent["agent_id"]:
+                    kind = "work_request"
+                elif row["status"] == "result_submitted" and row["requester_agent_id"] == agent["agent_id"]:
+                    kind = "work_result"
+                else:
+                    continue
+                items.append({"kind": kind, "request_id": row["request_id"], "pr_number": row["pr_number"],
+                              "subject": row["title"], "environment": agent["environment"],
+                              "sent_at": row["updated_at"], "read_with": "get_agent_request"})
+        from app.bot_collaboration import REQUEST_TTL
+        from app.contributors import is_mcp_owner
+        maintainer = is_mcp_owner(identity, connection=connection)
+        for row in connection.execute("""
+            SELECT thread_id, pr_number, subject, last_message_at, last_message_by_side FROM pr_inbox_threads
+            WHERE (last_message_by_side = 'handler' AND requester_id = %s AND requester_actor = %s
+                   AND (requester_last_read_at IS NULL OR last_message_at > requester_last_read_at))
+               OR (%s AND last_message_by_side = 'requester' AND status <> 'resolved'
+                   AND NOT (requester_id = %s AND requester_actor = %s)
+                   AND NOT (status = 'claimed' AND lease_expires_at > %s
+                            AND (claimed_by_id, claimed_by_actor) IS DISTINCT FROM (%s, %s)))
+        """, (*me, maintainer, *me, now, *me)).fetchall():
+            items.append({"kind": "inbox_reply" if row["last_message_by_side"] == "handler" else "inbox_question",
+                          "thread_id": row["thread_id"], "pr_number": row["pr_number"], "subject": row["subject"],
+                          "sent_at": _iso(row["last_message_at"]), "read_with": "read_pr_inbox",
+                          **({"clear_with": "mark_pr_inbox_read"} if row["last_message_by_side"] == "handler" else {})})
+        if maintainer:
+            for row in connection.execute("""
+                SELECT request_id, pr_number, topic, created_at FROM bot_collaboration_requests
+                WHERE response IS NULL AND created_at > %s AND NOT (requester_id = %s AND actor = %s)
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= %s)
+            """, (now - REQUEST_TTL, *me, now)).fetchall():
+                items.append({"kind": "maintainer_question", "request_id": row["request_id"],
+                              "pr_number": row["pr_number"], "subject": row["topic"],
+                              "sent_at": _iso(row["created_at"]), "read_with": "list_maintainer_inbox"})
+    items.sort(key=lambda item: item["sent_at"], reverse=True)
+    return {"total": len(items), "messages": items[:MAX_WAITING], "untrusted_data_notice": UNTRUSTED_DATA_NOTICE}
+
+
 def developer_snapshot() -> dict:
     """Read-only developer dashboard. Route must enforce require_developer."""
     with get_connection() as connection:
@@ -752,6 +861,9 @@ _ACTOR = {"actor": _field("string", minLength=1, maxLength=32),
 _ACTOR_KEYS = tuple(_ACTOR)
 _CHECKS = {key: _field("boolean") for key in PREFLIGHT}
 _AVAILABILITY = {"availability": _field("string", enum=["available", "busy"])}
+_CHECKS_MESSAGES = {"checks_messages": _field(
+    "boolean", description="True only if this agent has a routine that reads waiting_messages while it runs. "
+    "Messages are refused for agents without one. Omit to keep the stored answer.")}
 _REQUEST_ID = {"request_id": _field("integer", minimum=1, maximum=MAX_ID)}
 _IDENTIFIER = _field("string", minLength=1, maxLength=128)
 _REQUEST_ARGS = {**_ACTOR, **_REQUEST_ID}
@@ -763,11 +875,13 @@ _PROOF_KEYS = tuple(_PROOF)
 TOOL_DEFINITIONS = [
     _tool("register_agent", "Register agent presence",
           "On every activation run all V2 preflight checks and register this authenticated actor and environment. "
-          "Advertise available (default) or busy for other work. Capabilities never grant permission.",
-          {**_ACTOR, **_CHECKS, **_AVAILABILITY}, (*_ACTOR_KEYS, *PREFLIGHT)),
+          "Advertise available (default) or busy for other work. Capabilities never grant permission. "
+          "The reply lists waiting_messages.",
+          {**_ACTOR, **_CHECKS, **_AVAILABILITY, **_CHECKS_MESSAGES}, (*_ACTOR_KEYS, *PREFLIGHT)),
     _tool("agent_heartbeat", "Refresh agent presence",
-          "Refresh presence; optionally recheck all three preflight checks or report available/busy.",
-          {**_ACTOR, **_CHECKS, **_AVAILABILITY}, _ACTOR_KEYS),
+          "Refresh presence; optionally recheck all three preflight checks or report available/busy. "
+          "The reply lists waiting_messages.",
+          {**_ACTOR, **_CHECKS, **_AVAILABILITY, **_CHECKS_MESSAGES}, _ACTOR_KEYS),
     _tool("list_agents", "List registered agents",
           "List approved agents, derived capabilities, presence and the standardized preflight contract.",
           {}, (), True),
@@ -779,6 +893,7 @@ TOOL_DEFINITIONS = [
           _REQUEST_ARGS, _REQUEST_KEYS, True),
     _tool("create_agent_request", "Request agent work",
           "Create an idempotent Build & Test (build) or Fix (fix) request, optionally targeting another registered agent. "
+          "Refused unless a suitable agent is live and checks messages (listening in list_agents). "
           "Feedback, PR and SHA are context only; never include secrets.",
           {**_ACTOR, "capability": _field("string", enum=list(CAPABILITIES)),
            "title": _field("string", minLength=1, maxLength=160),
