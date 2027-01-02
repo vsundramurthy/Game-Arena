@@ -507,6 +507,7 @@ Standard operating-system and runtime variables such as `PATH`, `HOME`, `TMPDIR`
 | Name | What it's for | Where it's set | Files that read it | Where to get or regenerate it | Secret? |
 | --- | --- | --- | --- | --- | --- |
 | `ARENA_BENCHMARK_TOKEN` | Developer bearer token for publishing benchmark summaries to the local gateway. | Agent shell only when publishing | [`tools/agent_benchmark.py`](../tools/agent_benchmark.py) | Obtain a developer session token and supply it through the environment. | Yes |
+| `GAME_ARENA_SHADOW_BRIDGE` | Set to `1` to let the local gateway listen for private Luna shadow requests from production MCP. | Local gateway only | [`backend/app/model_gateway.py`](../backend/app/model_gateway.py) | Enable only on an authorized gateway worker. | No |
 | `DATABASE_URL` | Connection string for the main Postgres database, which stores games, accounts and feedback. | Auto-set by the Neon integration (Vercel Production); local only; GitHub Actions workflow (temporary disposable database) | [`.github/workflows/isolated-preview.yml`](../.github/workflows/isolated-preview.yml)<br>[`.github/workflows/multiplayer-browser.yml`](../.github/workflows/multiplayer-browser.yml)<br>[`backend/app/db.py`](../backend/app/db.py)<br>[`backend/tests/test_verify_restore.py`](../backend/tests/test_verify_restore.py)<br>[`backend/tools/verify_restore.py`](../backend/tools/verify_restore.py)<br>[`tools/check_db_guard.py`](../tools/check_db_guard.py)<br>[`tools/run-backend.sh`](../tools/run-backend.sh) | Neon console → Connect. Rotate the database role password in Neon, then sync the integration and redeploy. Locally, Docker Compose supplies its own database. | Yes |
 | `DEV_MASTER_EMAILS` | Comma-separated verified Google emails with developer access and permission to manage the developer list. | Vercel Production | [`backend/app/auth.py`](../backend/app/auth.py) | Configure trusted recovery addresses externally and redeploy. | Private (personal data) |
 | `DEV_MODE_EMAILS` | Additional verified Google developers. | Vercel Production bootstrap, then encrypted database | [`backend/app/auth.py`](../backend/app/auth.py) | Masters edit the imported list in Dev Secrets. | Private (personal data) |
@@ -531,7 +532,7 @@ Standard operating-system and runtime variables such as `PATH`, `HOME`, `TMPDIR`
 | `CI_QUEUE_TEAM_LOGINS` | Comma-separated approved GitHub logins that get team-member access to the CI queue. | Vercel Production (optional; not currently set) | [`backend/app/ci_queue.py`](../backend/app/ci_queue.py) | Maintainer chooses approved GitHub logins; see [CI queue](ci-queue-mcp.md). | No |
 | `BOT_COLLAB_MAINTAINER_GITHUB_ID` | **Single-maintainer leftover.** Legacy numeric GitHub ID used only to backfill the original owner's account binding. It does not grant a role; maintainer roles now come from the contributors database. | Vercel Production | [`backend/app/contributors.py`](../backend/app/contributors.py) | No longer needed once the original owner's binding exists; other owners bind on their first authenticated use. Can be removed from Vercel after confirming that binding. | No |
 | `PORT` | Network port on which the containerized API listens. | Vercel Production; local only | [`Dockerfile`](../Dockerfile) | Vercel project environment settings; the Docker image sets a default. Use a free host port, leaving port 8000 to the owner's checkout, when running an isolated preview. | No |
-| `DATABASE_URL_UNPOOLED` | Direct Neon database connection string that bypasses the connection pool. **unused (Neon integration)**. | Auto-set by the Neon integration (Vercel Production) | None | Neon console → Connect. Rotate the database role password in Neon, then sync the integration and redeploy. | Yes |
+| `DATABASE_URL_UNPOOLED` | Direct connection to the same Neon database for PostgreSQL notifications on the private shadow SSE stream. | Auto-set by the Neon integration (Vercel Production) | [`backend/app/feedback_mcp.py`](../backend/app/feedback_mcp.py) | Neon console → Connect. Rotate the database role password in Neon, then sync the integration and redeploy. | Yes |
 | `PGHOST` | Neon database host name through the connection pool. **unused (Neon integration)**. | Auto-set by the Neon integration (Vercel Production) | None | Neon console → Connect. | No |
 | `PGHOST_UNPOOLED` | Neon database host name for direct connections. **unused (Neon integration)**. | Auto-set by the Neon integration (Vercel Production) | None | Neon console → Connect. | No |
 | `PGDATABASE` | Name of the Neon database. **unused (Neon integration)**. | Auto-set by the Neon integration (Vercel Production) | None | Neon console → Connect. | No |
@@ -718,7 +719,8 @@ Standard operating-system and runtime variables such as `PATH`, `HOME`, `TMPDIR`
 
 
 Variables marked **unused (Neon integration)** are added by the Neon integration but are not used by Game Arena's production code.
-The application connects to Postgres only through `DATABASE_URL`.
+Application transactions use `DATABASE_URL`. The private shadow event stream
+uses `DATABASE_URL_UNPOOLED` to receive PostgreSQL notifications.
 
 ## 8. Local development (Docker) and cloud execution
 

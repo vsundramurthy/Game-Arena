@@ -25,15 +25,25 @@ def seeded_collaboration(client):
     try:
         agent_work.dispatch(
             "register_agent",
-            {**actor, "repo_access": True, "workspace_write": True, "docker_access": False},
+            {**actor, "repo_access": True, "workspace_write": True, "docker_access": False, "checks_messages": True},
             identity,
         )
+        # A request needs a listener; remove it again so the page shows one agent.
+        listener = agent_work.dispatch(
+            "register_agent",
+            {"actor": "listener", "environment": "local", "repo_access": True, "workspace_write": True,
+             "docker_access": True, "checks_messages": True},
+            identity,
+        )["agent"]["agent_id"]
         agent_work.dispatch(
             "create_agent_request",
             {**actor, "capability": "build", "title": "Verify isolated build", "instructions": "Synthetic request.",
              "idempotency_key": "dev-test", "head_sha": "b" * 40},
             identity,
         )
+        with get_connection() as connection:
+            connection.execute("DELETE FROM agent_work_events WHERE agent_id = %s", (listener,))
+            connection.execute("DELETE FROM agent_work_agents WHERE agent_id = %s", (listener,))
         yield
     finally:
         with get_connection() as connection:
@@ -108,8 +118,8 @@ def test_agent_collaboration_reflects_persisted_management_policy_across_heartbe
     tgt_id = Identity(login=tgt_login, user_id="7654323", scopes=frozenset((READ, WRITE)))
     actor = {"actor": "grok-bot", "environment": "local"}
     try:
-        agent_work.dispatch("register_agent", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True}, req_id)
-        target = agent_work.dispatch("register_agent", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True}, tgt_id)["agent"]
+        agent_work.dispatch("register_agent", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True, "checks_messages": True}, req_id)
+        target = agent_work.dispatch("register_agent", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True, "checks_messages": True}, tgt_id)["agent"]
         work_req = agent_work.dispatch(
             "create_agent_request",
             {**actor, "capability": "build", "title": "Run suite", "instructions": "Verify build",
@@ -145,8 +155,8 @@ def test_agent_collaboration_reflects_persisted_management_policy_across_heartbe
         assert stale.status_code == 409
 
         # Heartbeat and re-registration must never overwrite persisted permissions.
-        agent_work.dispatch("agent_heartbeat", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True}, tgt_id)
-        agent_work.dispatch("register_agent", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True}, tgt_id)
+        agent_work.dispatch("agent_heartbeat", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True, "checks_messages": True}, tgt_id)
+        agent_work.dispatch("register_agent", {**actor, "repo_access": True, "workspace_write": True, "docker_access": True, "checks_messages": True}, tgt_id)
 
         snap = client.get(BASE).json()
         assert snap["can_manage_agents"] is True
