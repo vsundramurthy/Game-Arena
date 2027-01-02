@@ -204,8 +204,8 @@ test("fails when body has Feedback: #218 but title omits trailing (#218)", () =>
     body: "Feedback: #218\nLifecycle-Owner: jayeshVenkat (grok-bot)",
   }));
   assert.equal(r.ok, false);
-  assert.match(r.errors.join(" "), /PR title must end with "\(#<id>\)" matching the linked feedback item/);
-  assert.match(r.errors.join(" "), /Fix lobby layout \(#<id>\)/);
+  assert.match(r.errors.join(" "), /PR title must end with "\(Feedback #<id>\)" matching the linked feedback item/);
+  assert.match(r.errors.join(" "), /Fix lobby layout \(Feedback #<id>\)/);
 });
 
 test("fails when title ends with (#218) and body has Feedback: #219", () => {
@@ -223,7 +223,7 @@ test("fails when title ends with PR (#218)", () => {
     body: "Feedback: #218\nLifecycle-Owner: jayeshVenkat (grok-bot)",
   }));
   assert.equal(r.ok, false);
-  assert.match(r.errors.join(" "), /PR title must end with "\(#<id>\)" matching the linked feedback item/);
+  assert.match(r.errors.join(" "), /PR title must end with "\(Feedback #<id>\)" matching the linked feedback item/);
 });
 
 test("fails when title ends with pull request (#218)", () => {
@@ -232,7 +232,7 @@ test("fails when title ends with pull request (#218)", () => {
     body: "Feedback: #218\nLifecycle-Owner: jayeshVenkat (grok-bot)",
   }));
   assert.equal(r.ok, false);
-  assert.match(r.errors.join(" "), /PR title must end with "\(#<id>\)"/);
+  assert.match(r.errors.join(" "), /PR title must end with "\(Feedback #<id>\)"/);
 });
 
 test("fails when only the title has trailing (#218) and the body lacks Feedback: #<id>", () => {
@@ -566,6 +566,29 @@ test("verified direct maintainers are exempt on every protected path", async () 
   }
 });
 
+test("related feedback and dependencies leave only the primary feedback ID", () => {
+  for (const note of [
+    "Related to #475", "Depends on #475", "Related feedback: #475",
+    "Related to feedback #475", "- **Depends on:** Feedback item `#475`",
+    "This is the server portion of the agent health panel follow-up to feedback #475.",
+    "Related: feedback #475. Depends on feedback #474.",
+  ]) {
+    const r = evaluatePrRules(base({body: base().body + "\n" + note}));
+    assert.equal(r.ok, true, note + " " + r.errors.join(" "));
+    assert.deepEqual(r.feedbackIds, [93]);
+  }
+});
+
+test("context cannot replace the primary header or conceal another implementation", () => {
+  for (const body of [
+    "Related to feedback #93\nLifecycle-Owner: jayeshVenkat (grok-bot)",
+    base().body + "\nRelated to feedback #475. Implements feedback #477.",
+    base().body + "\nDepends on feedback #475\nFeedback: `#477`",
+    base().body + "\nFeedback: `#93`",
+    base().body + "\nRelated to\nFeedback: #475",
+  ]) assert.equal(evaluatePrRules(base({body})).ok, false, body);
+});
+
 test("paired review and CI backend edits still require a verified direct maintainer", () => {
   const input = protectedPr({
     author: "maintainer-one",
@@ -580,4 +603,24 @@ test("paired review and CI backend edits still require a verified direct maintai
   assert.equal(evaluatePrRules({ ...input, trustedApprovers: [] }).ok, false);
   assert.equal(evaluatePrRules({ ...input, author: "maintainer-two" }).ok, false);
   assert.equal(evaluatePrRules({ ...input, author: "game-arena-grok-bot[bot]" }).approvalPending, true);
+});
+
+test("explicit feedback suffix matches one header even after PR mentions", () => {
+  const body = "Feedback: `#218`\nLifecycle-Owner: jayeshVenkat (human)\nRelated PRs #22 and #23";
+  for (const title of ["Fix lobby (Feedback #218)", "Fix PR (Feedback #218)", "Fix lobby (#218)"]) {
+    const result = evaluatePrRules(base({ title, body }));
+    assert.equal(result.ok, true, result.errors.join("\n"));
+    assert.deepEqual(result.feedbackIds, [218]);
+  }
+  for (const title of ["Fix (Feedback #219)", "Fix (Feedback #218) extra", "Fix (PR #218)", "Fix (Feedback #abc)"]) {
+    assert.equal(evaluatePrRules(base({ title, body })).ok, false, title);
+  }
+});
+
+test("a labeled title matches only the primary ticket when the body cites dependencies", () => {
+  const body = base().body + "\nDepends on feedback #475";
+  const result = evaluatePrRules(base({ title: "Fix lobby layout (Feedback #93)", body }));
+  assert.equal(result.ok, true, result.errors.join("\n"));
+  assert.deepEqual(result.feedbackIds, [93]);
+  assert.equal(evaluatePrRules(base({ title: "Fix lobby layout (Feedback #475)", body })).ok, false);
 });

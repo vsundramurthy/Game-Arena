@@ -526,12 +526,14 @@ requests conflict (feedback #379). Now only the post-merge job owns it.
 
 - **Post-merge job.** On pushes to `main`, the Actions list shows **GameArena Workflow**
   for `.github/workflows/lobby-smoke.yml` followed by the merge subject.
-  App merges display `GameArena Workflow (PR #488) (Feedback #480)`. If the PR title
-  lacks a feedback ID, the App supplies only the PR number.
+  App merges display the PR summary followed by the PR and feedback IDs, for example
+  `GameArena Workflow · Fix input (PR #488) (Feedback #480)`. The trailing feedback
+  suffix is removed from the summary. If the PR title lacks a feedback ID, the
+  App supplies only the PR number.
   For the same format on manual merges, set the merge commit subject to
   `(PR #488) (Feedback #480)` using the actual numbers. GitHub evaluates the run
   name before jobs start, so its **Pull request title** default still displays
-  the original subject, e.g. `Fix input (#480) (#488)`. Unrecognized pushes show the run number.
+  the original subject, e.g. `Fix input (Feedback #480) (#488)`. Unrecognized pushes show the run number.
   PR events keep GitHub’s default title. That run on main includes separate owner-label and
   test-catalog jobs. After the required main checks and production alias pass,
   the upstream run calls `.github/workflows/test-catalog-post-merge.yml`.

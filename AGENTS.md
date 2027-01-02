@@ -47,7 +47,25 @@ asks its human to refresh or reconnect the MCP. The agent never skips the
 step or works around it without the MCP. See
 [Connect](docs/feedback-mcp.md#connect).
 
-1. **Track the work.** Find the matching Game Arena feedback report or create
+**Say "feedback ticket", not "feedback" or "review".** When writing to people
+(chat, step names, PR text and comments), call an item tracked in the Feedback
+MCP a "feedback ticket", for example "feedback ticket 485". Use "review" only
+for a code review of a pull request. "Feedback item" and "feedback report" in
+older text mean the same thing. Tool names, arguments and the required
+``Feedback: `#<id>` `` header line do not change.
+
+**Search before filing.** Before creating a feedback ticket, call `list_feedback` with
+`similar_to` set to the proposed ticket. Check related terms and the affected
+game or feature too. If the same work exists, do not create another ticket or
+start a second implementation. Report its ID, status, assigned fixer and actor,
+and any live claim. Distinguish assignment from a live lease. If
+`create_feedback` returns `created=false`, stop and inspect the matches.
+Never reword a duplicate to bypass the check. Clarify uncertain scope with
+the requester. Start only explicitly assigned work, verify the stored fixer
+and actor, and stop if a competing start wins. Respect existing leases and
+use the authorized handoff procedure before taking over.
+
+1. **Track the work.** Find the matching Game Arena feedback ticket or create
    one with the requested behavior and acceptance criteria. Mark it
    `in_progress`, verify the status and record its ID before making changes.
    Reuse the same report through revisions. When filing a report, include the
@@ -65,6 +83,15 @@ step or works around it without the MCP. See
    `multiplayer`, `arena_shell` or `single_game`), an optional `game` slug
    (e.g. `fast_hoops`, `hyper_puck`), short lowercase `tags`, and a concise
    one-sentence reusable `learning` rule.
+   **Search for overlapping pull requests.** Before starting implementation or
+   opening a PR, inspect open and draft PRs for the same feedback ticket,
+   feature scope and changed files. Reuse a matching PR for follow-up commits
+   when its owner and the applicable lifecycle claim authorize the work.
+   Coordinate an authorized handoff before touching another owner's PR, and
+   move a ready PR to Draft through the claimed workflow before editing.
+   Keep distinct scopes separate and record the reason when creating a new PR.
+   After changes, run the required tests again and obtain independent review and
+   CI on the new head.
 2. **Start from current upstream main.** In the isolated clone, fetch the
    latest upstream `main` and create a dedicated branch from it. Preserve
    local edits and secrets. Commit locally and retain the branch through review.
@@ -92,9 +119,9 @@ step or works around it without the MCP. See
    `main`. This fork requirement does not apply to `jayeshVenkat`'s own
    agents, which push branches directly to `Jayesh-Gaming-World/Game-Arena`
    and open the PR from that branch. Include the feedback ID, change summary
-   and test results. Every pull request title must end with `(#<id>)`,
+   and test results. Every new pull request title must end with `(Feedback #<id>)`,
    matching the single `Feedback: #<id>` in the PR body, for example
-   `Fix lobby layout (#220)`. Verify the PR URL, base, head and diff. Record the link
+   `Fix lobby layout (Feedback #220)`. Verify the PR URL, base, head and diff. Record the link
    in the work log and keep feedback `in_progress` while the PR is open.
 
    **Open every pull request as a draft first.** This rule applies to every
@@ -102,6 +129,11 @@ step or works around it without the MCP. See
    whether the branch lives in a personal fork or in the upstream repository.
 
    - Always create the pull request as a **draft** (`draft: true`).
+   - To claim or renew `draft_build`, register the matching worker and
+     verify the [Build & Test requirements](docs/pr-lifecycle-claims.md#draft-claim-requirements).
+     The effective `build` role requires repository access, isolated
+     workspace write access and a reachable Docker daemon. A preview
+     outside Docker cannot satisfy this check. Fix stays separate.
    - Claim `draft_build` with `claim_pr_job` on the live draft head. Once
      finished, locally tested and pushed, mark the pull request **ready for
      review** under that claim without waiting for CI. Reserve `mark_ready`
@@ -236,8 +268,9 @@ coding assistant such as ChatGPT, Claude, Gemini, Maintainer Agent or any other.
     account's single agreed actor (on the owner account,
     `grok-bot`); contributors on other accounts choose their own
     actor names freely.
-  - Every pull request title must end with `(#<id>)` matching that same
-    feedback ID, for example `Fix lobby layout (#220)`. `enforce-rules`
+  - Every new pull request title must end with `(Feedback #<id>)` matching that same
+    feedback ID, for example `Fix lobby layout (Feedback #220)`. Existing titles
+    ending in `(#<id>)` remain valid. `enforce-rules`
     fails when the trailing title ID is missing, when it is a pull-request
     mention such as `PR (#<id>)`, or when it does not match
     `Feedback: #<id>` in the body. The body line is still required.

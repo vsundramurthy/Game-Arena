@@ -151,6 +151,8 @@ test("main merges display one GameArena Workflow run with independent post-merge
   });
   assert.equal(title("(PR #488) (Feedback #480)"), "GameArena Workflow (PR #488) (Feedback #480)");
   assert.equal(title("PR #470 · Feedback #279"), "GameArena Workflow · PR #470 · Feedback #279");
+  assert.equal(title("Fix input (Feedback #279)"), "GameArena Workflow · Fix input (Feedback #279)");
+  assert.equal(title("Fix input (Feedback #279) (#470)"), "GameArena Workflow · Fix input (Feedback #279) (#470)");
   assert.equal(title("Fix input (#279) (#470)"), "GameArena Workflow · Fix input (#279) (#470)");
   assert.equal(title("PR #470"), "GameArena Workflow · PR #470");
   assert.equal(title("Maintenance"), "GameArena Workflow · Push 601");
@@ -176,6 +178,16 @@ test("main merges display one GameArena Workflow run with independent post-merge
       assert.notEqual(evaluate(lobby["run-name"], event), "GameArena Workflow");
     }
   }
+});
+
+test("contributor label reconciliation can write PR labels only on upstream main pushes", () => {
+  const job = lobby.jobs["contributor-approval-label"];
+  assert.deepEqual(job.permissions, { contents: "read", "pull-requests": "write", issues: "write" });
+  const main = { event_name: "push", ref: "refs/heads/main", repository: "Jayesh-Gaming-World/Game-Arena" };
+  assert.equal(evaluate(job.if, main), true);
+  assert.equal(evaluate(job.if, { ...main, ...prEvent(437, "synchronize") }), false);
+  assert.equal(evaluate(job.if, { ...main, repository: "contributor/Game-Arena" }), false);
+  assert.equal(evaluate(job.if, { ...main, ref: "refs/heads/feature" }), false);
 });
 
 test("main pushes and manual runs never cancel each other", () => {

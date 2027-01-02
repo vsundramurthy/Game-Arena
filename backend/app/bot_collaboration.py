@@ -355,6 +355,11 @@ def _ask(args, identity):
             return _replay_request(existing, pr_number, actor, topic, question)
         if not has_active_mcp_owner(connection):
             raise BotCollaborationError("Maintainer inbox is not configured; try later.")
+        from app import agent_work
+        try:
+            agent_work.require_listening_maintainer(connection, identity.user_id, actor)
+        except agent_work.AgentWorkError as error:
+            raise BotCollaborationError(str(error)) from error
         _check_backlog(connection, identity)
 
     _reserve_lookup(identity.user_id, "ask")

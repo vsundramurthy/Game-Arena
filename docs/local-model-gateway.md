@@ -83,6 +83,16 @@ Instances using the same home share settings even if their ports differ.
   Completions base URL over HTTPS or loopback HTTP, for example
   `http://127.0.0.1:11434/v1`. Each API provider has one editable profile.
   API calls can incur separate charges. Switching models clears the chat.
+* **Ollama.** Start Ollama and open **Upstream models → Configure providers →
+  Ollama**. Enter a loopback or private network IP and a port (defaults
+  `127.0.0.1` and `11434`). Use **Test connection** before **Save provider**.
+  The router checks `/v1/models` without sending a prompt or API key. Choose
+  a discovered model in the prompt picker. **Refresh models** reloads the
+  list after installing or removing a model. Compatible models can use
+  selected tools. Usage is grouped under Ollama. On a LAN, HTTP sends
+  prompts and tool results unencrypted. Use a trusted network.
+  The browser remembers expanded panels and sidebar visibility locally.
+  Desktop and narrow screens have separate sidebar preferences.
 * **Downstream apps.** Select OpenClaw or add an app, check its allowed models,
   and create its key. Copy the configuration when shown. Save models keeps
   that key. Rotation or removal revokes it for future requests and socket
@@ -104,10 +114,33 @@ successful discovery. Enter submits and Shift+Enter inserts a newline.
 
 ### Local development agent
 
-Enable **Agent** and choose **Configure**. Verify the GitHub CLI login and
-set up a separate workspace for the actor. Use **Sign in with GitHub for
+Enable **Agent**. Choose a saved profile or **New profile**. The profile
+name is the actor name, such as `ollama-builder`. Use lowercase letters,
+digits and single hyphens, starting with a letter, up to 32 characters.
+Expand the profile under **Development agent** to verify identity, set up
+the actor workspace, select tools, choose permissions and set a per-run
+token budget. Click **Save profile**. The browser remembers the selected
+name across reloads and keeps it when switching models.
+
+Choose **Edit profile** or expand the profile in the sidebar, change the
+selections and click **Save changes**. Saving unchanged settings keeps the
+same revision. To use a different actor, create another profile. Deleting
+a profile leaves the workspace on disk and does not revoke credentials.
+Profiles live in the local router database. They contain no secrets,
+authorization results or unattended consent. Access is checked again at
+execution. Local tool choices must also be enabled under **localhost/mcp**.
+Custom MCP servers are interactive only. Each scheduled job is tied to
+the saved profile revision. Recreate schedules after changing a profile
+to confirm the new permissions and any unattended changes.
+
+Verify the GitHub CLI login and set up a separate workspace for the actor. Use **Sign in with GitHub for
 Arena writes** to request write scope, then verify and register the actor
-for the chosen model. A read-only grant cannot establish maintainer access.
+for the chosen model. After **Register agent** succeeds, enabling Agent with
+the remembered profile or selecting that profile in Agent mode repeats
+registration for its registered model. The progress bar stays visible until
+the gateway confirms registration or shows an error. A different model or
+GitHub account requires manual registration. Deleting the profile clears its
+local registration. A read-only grant cannot establish maintainer access.
 Refresh checks the connection and reloads tools without widening the grant.
 Registration cannot grant roles that the Arena service has not approved.
 
@@ -115,7 +148,22 @@ Choose only trusted tools. Read exposes inspection functions, Ask pauses for
 confirmation on changes, and Auto permits eligible changes. Publishing and
 PR state changes require interactive confirmation. Existing PR edits require
 a live claim on a writable fork Draft. The router renews claims during a run.
-It cannot approve or merge a PR. External clients get no browser agent tools.
+External clients get no browser agent tools.
+
+The GitHub group includes two interactive tools for registered maintainers.
+Pass the PR number and full current head SHA to `github_check_merge_pr` for
+a read-only preflight. It reports blockers without claiming a job. A passing
+preflight still requires server authorization and final GitHub App checks.
+
+With explicit confirmation, `github_merge_pr` checks the live CI and Merge
+roles, approved App driver, feedback ownership, queue, independent approval,
+PR checks and green main. It reserves the exact revision through Arena and
+dispatches `app-merge.yml` on upstream main through the local GitHub CLI.
+The private key stays in GitHub Actions. After dispatch the gateway verifies
+the merged head before reporting success. If confirmation times out, check
+the workflow and reconcile the reservation before retrying. Scheduled turns
+and external MCP clients have no merge tool.
+
 The model sees selected tool results and applicable project instructions.
 The activity log records the actor, model, tool, status and timing.
 
@@ -182,6 +230,19 @@ browser and MCP actions. Supplying a shell, a pipe or a credential path is
 rejected. `pwd` reports a virtual root. Source reads are limited to visible
 regular files up to 256,000 bytes. No arbitrary program runs on the host.
 
+### Automatic read batching
+
+Each agent asks its provider to group independent reads in one response.
+The gateway dispatches up to three eligible calls at a time per turn and
+returns their results in request order. Calls arriving in different model
+responses cannot overlap. Browser actions, Docker jobs, writes, unknown
+tools and approvals run one at a time after preceding reads finish.
+
+Local `terminal_run` calls qualify only when the installed sandbox parses
+the full command as a supported workspace inspection. Without that sandbox,
+terminal calls remain sequential. Existing selection and permission checks
+still apply. Parallel execution never grants a tool or an approval.
+
 ### localhost/mcp
 
 Open **Tools → localhost/mcp**, turn on **Enable**, check individual
@@ -241,3 +302,65 @@ credentials are in `chatgpt.providers.json` and `chatgpt.mcp.json`.
 The local `chatgpt.router.sqlite3` database stores hashed app keys, daily
 totals, scheduled prompts and latest results. These files use filesystem
 permissions, without additional encryption. Avoid secrets in saved prompts.
+
+### Agent checkout recovery
+
+Check Git status before claiming work. For local Draft PRs the gateway verifies
+the claim, branch, fork access and exact head, then uses a separate clone under
+`.jobs/<actor>/pr-<number>/<head>` beside the profile workspace. Later calls
+in the turn use that clone. A matching checkout can resume with uncommitted
+edits. A changed binding or unexpected local commit requires inspection.
+The gateway never stashes or resets the original branch.
+
+Recoverable reads and failed sandbox commands return a code, a reason and a
+suggested next step. Pending writes in that batch are deferred. The model must
+reassess before trying again. An immediate identical retry stops, as does a
+second identical failure or a fifth recoverable failure in one run. Permission
+loss, stale claims and uncertain writes stop execution. Publishing still
+requires confirmation.
+
+### Private shadow requests from another machine
+
+The requester connects to the production Game Arena Feedback MCP as an
+approved writer and registers its own actor and environment. The gateway
+worker uses the same GitHub account with an approved local `chatgpt` actor
+and authorized Luna access. Set `GAME_ARENA_SHADOW_BRIDGE=1` on the worker
+when you want it to accept private requests. The local gateway continues to
+listen on loopback. It opens an outbound connection to production.
+
+The server uses the Neon integration's `DATABASE_URL_UNPOOLED` for a direct
+connection to the same database as `DATABASE_URL`. Ordinary MCP
+transactions can continue using the transaction pool. The event stream
+uses PostgreSQL notifications and reconnects regularly. The durable queue
+is checked after every subscription, including after the gateway was off.
+
+1. After starting a new chat, call `list_my_shadow_requests` with your actor
+   and environment to find existing jobs and avoid sending the same task again.
+2. Call `ping_shadow_gateway` with your actor and environment to check whether
+   the gateway is online, accepting jobs, and has a free slot.
+3. Call `request_shadow` with the requesting actor, its registered
+   environment, the open upstream PR number, the `code-review` skill, the
+   task text and a unique request key. Reuse that key if delivery is
+   uncertain. A repeated request returns the existing job's status and
+   session ID when available. The receipt says whether a gateway is listening and has a
+   free slot. An offline request stays queued until a gateway reconnects
+   or the request expires. Keep credentials out of the task.
+4. Save the returned request ID. Use `get_shadow_result` with that ID,
+   actor and environment to read status and receive the private findings.
+5. Check the returned PR head before acting on the findings. A moved head
+   requires a fresh request.
+
+Each account can run up to four short-lived shadow sessions. The gateway
+shows as offline when its heartbeat expires. Expired claims can be recovered and
+an old worker cannot submit a result after takeover. Each pending request
+expires after 30 minutes. Results are available to the requesting actor on
+the authenticated account for up to 24 hours. The shadow reads the PR diff
+and returns text. It has no editing, publishing or merge tools.
+
+Only one queued or running request can target the same PR and shadow actor
+on an account. A duplicate from the original requester returns its existing
+request ID. Other requesters see that the PR is already covered.
+
+A reconnect to the event stream keeps reviews already running. A gateway
+process restart loses its in-memory reviews. Another worker can recover an
+unfinished request after the lease expires.

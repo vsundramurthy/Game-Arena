@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import uuid
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -20,6 +21,9 @@ CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest())
 EXPECTED_AGENT_WORK_TOOLS = {
     "register_agent", "agent_heartbeat", "list_agents", "list_agent_requests", "get_agent_request",
     "create_agent_request", "claim_agent_request", "renew_agent_claim", "update_agent_request",
+    "request_shadow", "get_shadow_result", "claim_shadow", "finish_shadow",
+    "list_my_shadow_requests",
+    "ping_shadow_gateway", "heartbeat_shadow_gateway",
     "submit_agent_result", "release_agent_request", "close_agent_request",
 }
 EXPECTED_WRITER_TOOLS = EXPECTED_AGENT_WORK_TOOLS | {
@@ -29,7 +33,7 @@ EXPECTED_WRITER_TOOLS = EXPECTED_AGENT_WORK_TOOLS | {
     "complete_pr_job", "begin_pr_action", "finish_pr_action", "retry_pr_action",
     "ask_maintainer", "get_request_status", "list_my_requests",
     "list_pr_inbox_query_types", "open_pr_inbox_query", "reply_pr_inbox_thread", "ping_pr_inbox_thread",
-    "read_pr_inbox", "resolve_pr_inbox_thread", "list_my_pr_inboxes",
+    "read_pr_inbox", "mark_pr_inbox_read", "resolve_pr_inbox_thread", "list_my_pr_inboxes",
     "get_review_knowledge",
     "ci_queue_state", "ci_queue_heartbeat", "list_ci_queue_work_orders",
     # Bot action catalog (Feedback #299). Admin-only tools appear only for active Owners.
@@ -903,6 +907,17 @@ def test_feedback_mcp_instructions_describe_six_stage_pr_lifecycle():
         assert expected in INSTRUCTIONS
 
 
+def test_feedback_tools_call_items_feedback_tickets_and_keep_review_for_code():
+    from app.feedback_mcp import INSTRUCTIONS, TOOLS_BY_NAME
+
+    # Some clients cut long instructions off, so the wording rule stays near the start.
+    assert '"feedback ticket" and use "review" only for a code review' in INSTRUCTIONS[:300]
+    for name in ("list_feedback", "create_feedback", "triage_feedback", "close_feedback", "close_obsolete_feedback"):
+        description = TOOLS_BY_NAME[name]["description"]
+        assert "feedback ticket" in description, name
+        assert "feedback report" not in description and "feedback item" not in description, name
+
+
 def test_agent_work_tools_require_active_writer(client, github):
     """MCP discovery and direct calls are denied to readers, including read tools."""
     _, owner = sign_in(client, github)
@@ -958,7 +973,7 @@ def test_agent_work_mcp_register_and_route_test_request(client, github, agent_wo
     for token, agent, docker in ((requester, requester_args, False), (executor, executor_args, True)):
         registered = call(
             client, token, "register_agent", **agent,
-            repo_access=True, workspace_write=True, docker_access=docker,
+            repo_access=True, workspace_write=True, docker_access=docker, checks_messages=True,
         )
         assert registered["isError"] is False, registered
 
@@ -967,11 +982,11 @@ def test_agent_work_mcp_register_and_route_test_request(client, github, agent_wo
     execute_agent = next(a for a in registry if a["actor"] == executor_actor)
     assert request_agent["login"] == "jayeshvenkat"
     assert execute_agent["login"] == "second-writer"
-    assert set(request_agent["capabilities"]) == {"build"}
-    assert set(execute_agent["capabilities"]) == {"build", "test", "fix"}
+    assert request_agent["capabilities"] == []
+    assert set(execute_agent["capabilities"]) == {"build", "fix"}
 
     created = call(
-        client, requester, "create_agent_request", **requester_args, capability="test",
+        client, requester, "create_agent_request", **requester_args, capability="build",
         title="MCP integration validation " + suffix, instructions="Test the exact supplied revision.",
         target_agent_id=execute_agent["agent_id"], idempotency_key="route-" + suffix,
         head_sha="a" * 40,
@@ -1068,3 +1083,30 @@ def test_maintainer_settings_do_not_grant_secret_access(client, github, monkeypa
     finally:
         with db.get_connection() as conn:
             conn.execute("TRUNCATE dev_secret_history, dev_secret_values")
+
+
+def test_waiting_messages_arrive_with_replies_agents_already_get(client, github, monkeypatch):
+    from app import agent_work
+    monkeypatch.setenv("FEEDBACK_MCP_WRITERS", "jayeshvenkat, second-writer")
+    suffix = uuid.uuid4().hex[:8]
+    sender = sign_in(client, github, "jayeshvenkat")[1]["access_token"]
+    receiver = sign_in(client, github, "second-writer")[1]["access_token"]
+    checks = dict(environment="local", repo_access=True, workspace_write=True, docker_access=True, checks_messages=True)
+    me = {"actor": "from-" + suffix, "environment": "local"}
+    them = {"actor": "to-" + suffix, "environment": "local"}
+    call(client, sender, "register_agent", **{**checks, **me})
+    target = call(client, receiver, "register_agent", **{**checks, **them})["structuredContent"]
+    assert target["agent"]["listening"] is True
+    sent = call(client, sender, "create_agent_request", **me, capability="build", title="Ping " + suffix,
+                instructions="Check this.", target_agent_id=target["agent"]["agent_id"], idempotency_key="ping-" + suffix)
+    request_id = sent["structuredContent"]["request"]["request_id"]
+    beat = call(client, receiver, "agent_heartbeat", **them)["structuredContent"]
+    assert request_id in [m.get("request_id") for m in beat["waiting_messages"]["messages"]]
+
+    # A failed lookup must not turn a saved heartbeat into an error.
+    def broken(*_):
+        raise RuntimeError("lookup down")
+    monkeypatch.setattr(agent_work, "waiting_messages", broken)
+    beat = call(client, receiver, "agent_heartbeat", **them)
+    assert beat["isError"] is False
+    assert "waiting_messages" not in beat["structuredContent"]

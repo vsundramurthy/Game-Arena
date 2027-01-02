@@ -68,6 +68,7 @@ async def with_tools(body, ids, prepare, servers, scheduled):
                         raise ValueError
                     yield _sse({"tool_activity": call.function.name})
                     result = await invoke(call.function.name, args)
+                    yield _sse({"tool_completed": call.function.name})
                     body.messages.append(Message(role="tool", tool_call_id=call.id, content=result))
         except (ValueError, TypeError, KeyError, HTTPException, GatewayInferenceError):
             yield _sse({"error": {"message": "Tool request failed or reached its limit. Check MCP connections."}})
@@ -118,6 +119,17 @@ class Router:
         self.agents.local.install(app, origin, browser_request, read_body)
         self.agents.install(app, browser_request, read_body, model_list)
 
+        @app.post("/local/ollama/test")
+        async def test_ollama(request: Request):
+            browser_request(request)
+            try:
+                data = json.loads(await read_body(request))
+                if not isinstance(data, dict):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                raise HTTPException(422, "Invalid Ollama settings.") from None
+            return await self.providers.test_ollama(data)
+
         @app.post("/local/agents/providers")
         async def online(request: Request):
             browser_request(request)
@@ -130,12 +142,26 @@ class Router:
                 rows.insert(0, dict(id="web", name="ChatGPT Web", models=web))
             return {"providers": rows}
 
+        @app.post("/local/usage/tracking")
+        async def tracking(request: Request):
+            browser_request(request)
+            try:
+                data = json.loads(await read_body(request))
+            except (ValueError, RecursionError):
+                data = None
+            if not isinstance(data, dict) or set(data) != {"enabled"} or type(data["enabled"]) is not bool:
+                raise HTTPException(422, "Choose whether to track token usage.")
+            self.store.set_usage_tracking(data["enabled"])
+            return {"track_usage": self.store.track_usage}
+
         @app.post("/local/router")
         async def snapshot(request: Request):
             browser_request(request)
             return dict(providers=self.providers.public(), tools=self.tools.public(), apps=self.store.apps(),
-                        schedules=self.store.schedules(), usage=self.store.usage(), activity=self.store.recent(),
-                        local_mcp=self.agents.local.snapshot())
+                        schedules=self.store.schedules(), track_usage=self.store.track_usage,
+                        usage=self.store.usage(), activity=self.store.recent(),
+                        local_mcp=self.agents.local.snapshot(), profiles=self.store.profiles(),
+                        registered_models=self.store.registered_models())
 
         @app.post("/local/{kind}")
         async def configure(kind: str, request: Request):
@@ -175,4 +201,9 @@ class Router:
                 model = data.get("model")
                 if not isinstance(model, str) or model not in await model_list([model]):
                     raise HTTPException(422, "Choose an available model.")
+            if isinstance(data.get("agent"), dict) and "profile_revision" in data["agent"]:
+                ids = data.get("tool_ids", [])
+                if not isinstance(ids, list) or any(i != "arena" for i in ids):
+                    raise HTTPException(422, "Invalid schedule tools.")
+                self.agents.resolve(data["agent"], ids, scheduled=True)
             return self.store.schedule(data)
