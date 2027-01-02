@@ -11,12 +11,16 @@ import time
 
 from fastapi import HTTPException
 
+from app.agent_capabilities import BUILD, FIX, PREFLIGHT, effective_capability
+
 from app.gateway_inference import ToolDefinition
 from app.gateway_tools import ToolServers, _READS
 
 _JOBS = {"draft_requested": "draft_build", "change_requested": "address_ci_failures"}
 _ACTIONS = {"convert_to_draft", "mark_ready"}
 _LEASE = {"claim_pr_job", "renew_pr_claim", "release_pr_claim", "complete_pr_job"}
+_PRE_PR = {"start_pre_pr_work", "renew_pre_pr_work"}
+_PRE_PR_INTERVAL = 60
 _DESCRIPTIONS = {
     "claim_pr_job": "Claim one eligible Draft or Change Requested PR on your own writable fork.",
     "release_pr_claim": "Release your current claim without completing work.",
@@ -52,6 +56,8 @@ class ArenaAgent:
         self.identity = {}
         self.tools = {}
         self.claim = self._task = self._row = None
+        self._pre_task = self._pre_proof = None
+        self._pre_expiry = 0
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -94,7 +100,7 @@ class ArenaAgent:
 
     async def _presence(self, name, availability="busy"):
         checks = {key: self.workspace.get(key) is True
-                  for key in ("repo_access", "workspace_write", "docker_access")}
+                  for key in PREFLIGHT}
         agent = (await self._rpc(name, actor=self.actor, environment="local",
                                  availability=availability, **checks)).get("agent") or {}
         _require(agent.get("actor") == self.actor and agent.get("environment") == "local"
@@ -104,9 +110,8 @@ class ArenaAgent:
         self.identity.update(registered=True, roles=list(agent.get("effective_capabilities", [])))
 
     def _can_build(self):
-        return (self.identity.get("registered") and self.workspace.get("docker_access") is True
-                and self.workspace.get("repo_access") is True and self.workspace.get("workspace_write") is True
-                and {"build", "test"} <= set(self.identity["roles"]) and self.live_pr
+        return (self.identity.get("registered") and effective_capability(
+                    BUILD, self.workspace, self.identity.get("roles", [])) and self.live_pr
                 and _LEASE <= self.tools.keys())
 
     def definitions(self):
@@ -121,12 +126,20 @@ class ArenaAgent:
             schema = tool.get("inputSchema")
             if not isinstance(schema, dict):
                 continue
-            schema = {**schema, "properties": {k: v for k, v in schema.get("properties", {}).items() if k != "actor"},
-                      "required": [k for k in schema.get("required", []) if k != "actor"]}
+            bound = {"actor", "environment"} if name in ("get_agent_management_policy", "list_distributed_review_candidates", "list_agent_requests") else {"actor"}
+            schema = {**schema, "properties": {k: v for k, v in schema.get("properties", {}).items() if k not in bound},
+                      "required": [k for k in schema.get("required", []) if k not in bound]}
             definitions.append(("arena", not read, ToolDefinition(type="function", function={
                 "name": "arena__"+name, "description": str(tool.get("description", ""))[:1200],
                 "parameters": schema})))
         if self._can_build():
+            if _PRE_PR <= self.tools.keys() and not self.claim and not self._pre_proof:
+                definitions.append(("arena", True, ToolDefinition(type="function", function={
+                    "name": "arena__start_pre_pr_work",
+                    "description": "Start work only on a feedback ID explicitly assigned by the user. "
+                                   "Requires interactive confirmation. Never select open or stalled work automatically.",
+                    "parameters": {"type": "object", "properties": {"feedback_id": {"type": "integer", "minimum": 1}},
+                                   "required": ["feedback_id"], "additionalProperties": False}})))
             for name, description in _DESCRIPTIONS.items():
                 if name in _ACTIONS and not (self.pr_action and {"begin_pr_action", "finish_pr_action"} <= self.tools.keys()):
                     continue
@@ -134,14 +147,23 @@ class ArenaAgent:
                     "name": "arena__"+name, "description": description, "parameters": _PR})))
         return definitions
 
-    async def call(self, name, args):
+    async def call(self, name, args, *, confirmed=False):
         read = False
         async with self._lock:
             permitted = {t.function.name: not mutating for _, mutating, t in self.definitions()}
             _require(isinstance(args, dict) and name in permitted,
                      "This Game Arena tool is not enabled.")
             tool = name.removeprefix("arena__")
-            if tool in _DESCRIPTIONS:
+            if tool == "start_pre_pr_work":
+                fid = args.get("feedback_id")
+                _require(confirmed is True and set(args) == {"feedback_id"} and type(fid) is int and 0 < fid < 2**31)
+                await self._presence("agent_heartbeat")
+                _require(self._can_build())
+                proof = dict(feedback_id=fid, actor=self.actor, invocation_id=secrets.token_hex(16))
+                await self._pre_request(proof, start=True)
+                self._pre_task = asyncio.create_task(self._pre_heartbeat())
+                value = {"feedback_id": fid, "heartbeat_seconds": _PRE_PR_INTERVAL}
+            elif tool in _DESCRIPTIONS:
                 number = args.get("pr_number")
                 _require(set(args) == {"pr_number"} and type(number) is int and number > 0)
                 if tool == "claim_pr_job":
@@ -155,6 +177,8 @@ class ArenaAgent:
                 _require("actor" not in args)
                 if "actor" in self.tools[tool]["inputSchema"].get("properties", {}):
                     args = {**args, "actor": self.actor}
+                if tool in ("get_agent_management_policy", "list_distributed_review_candidates", "list_agent_requests"):
+                    args = {**args, "environment": "local"}
                 read = permitted[name]
                 if not read:
                     value = await self._rpc(tool, **args)
@@ -167,6 +191,52 @@ class ArenaAgent:
             if self._row.get(key):
                 text = text.replace(self._row[key], "[redacted]")
         return text
+
+    async def _pre_request(self, proof, *, start=False):
+        # Only the local broker holds the invocation proof. A renewal can never start work.
+        if start:
+            result = await self._rpc("start_pre_pr_work", confirmed=True, **proof)
+        else:
+            _require(self._can_build() and self._pre_expiry > time.time())
+            result = await self._rpc("renew_pre_pr_work", **proof)
+        work = result.get("work") or {}
+        generation = work.get("generation")
+        _require(work.get("feedback_id") == proof["feedback_id"] and work.get("actor") == self.actor
+                 and type(generation) is int and generation > 0 and (start or generation == proof["generation"])
+                 and _expires(work) > time.time())
+        self._pre_proof = {**proof, "generation": generation}
+        self._pre_expiry = _expires(work)
+
+    async def _pre_heartbeat(self):
+        try:
+            while True:
+                await asyncio.sleep(_PRE_PR_INTERVAL)
+                async with self._lock:
+                    await self._pre_request(self._pre_proof)
+        except HTTPException:
+            # A lost lease must not silently turn into an untracked run.
+            self._pre_expiry = 0
+
+    def check_pre_work(self, feedback_id=None):
+        if self._pre_proof:
+            _require(self._pre_expiry > time.time() and self._can_build()
+                     and (feedback_id is None or self._pre_proof["feedback_id"] == feedback_id),
+                     "Pre-PR work expired or belongs to another feedback item. Stop and verify the assignment.")
+
+    async def _stop_pre_work(self):
+        if self._pre_task:
+            self._pre_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._pre_task
+            self._pre_task = self._pre_proof = None
+
+    async def draft_opened(self, binding):
+        async with self._lock:
+            if self._pre_proof:
+                number = binding.get("number")
+                _require(binding.get("feedback_id") == self._pre_proof["feedback_id"] and type(number) is int)
+                await self._stop_pre_work()
+                await self._rpc("sync_pr_workflow", actor=self.actor, pr_number=number)
 
     async def _live(self, number):
         pr = await self.live_pr(number)
@@ -181,7 +251,7 @@ class ArenaAgent:
 
     def _valid(self, number):
         _require(type(number) is int and self._can_build() and self.claim and self.claim["pr_number"] == number
-                 and (self.claim["job_type"] != "address_ci_failures" or "fix" in self.identity["roles"])
+                 and (self.claim["job_type"] != "address_ci_failures" or FIX in self.identity["roles"])
                  and self._expiry > time.time() and not self._blocked,
                  "An active, unexpired claim without pending actions is required.")
 
@@ -239,8 +309,9 @@ class ArenaAgent:
             kind = _JOBS.get(row.get("state"))
             _require(kind and row.get("pr_number") == number and row.get("head_sha") == pr["head_sha"]
                      and not row.get("lease_expires_at") and row.get("feedback_id")
-                     and (pr["draft"] if kind == "draft_build" else "fix" in self.identity["roles"]),
+                     and (pr["draft"] if kind == "draft_build" else FIX in self.identity["roles"]),
                      "No eligible Draft or Change Requested job on this head.")
+            self.check_pre_work(row["feedback_id"])
             self._branch, self._repository = pr["branch"], pr["repository"]
             self._feedback = row["feedback_id"]
             invocation, previous = secrets.token_hex(16), 0
@@ -252,9 +323,14 @@ class ArenaAgent:
         _require(result.get("acquired") is True and type(job.get("generation")) is int
                  and job["generation"] > previous, "Game Arena did not grant a fresh claim.")
         self._accept(job, {**proof, "generation": job["generation"]})
+        await self._stop_pre_work()
 
     async def _verify(self, number, draft):
         self._valid(number)
+        if self.claim["job_type"] == "post_merge_verification":
+            _require(draft is None, "A merged PR cannot authorize branch changes.")
+            self.validation.check(number)
+            return
         pr = await self._live(number)
         _require(pr["head_sha"] == self.claim["head_sha"] and (draft is None or pr["draft"] == draft)
                  and (pr["branch"], pr["repository"]) == (self._branch, self._repository),
@@ -328,6 +404,7 @@ class ArenaAgent:
         async with self._lock:
             if self._closed:
                 return
+            await self._stop_pre_work()
             if self._task:
                 self._task.cancel()
                 with suppress(asyncio.CancelledError):

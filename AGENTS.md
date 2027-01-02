@@ -54,9 +54,25 @@ for a code review of a pull request. "Feedback item" and "feedback report" in
 older text mean the same thing. Tool names, arguments and the required
 ``Feedback: `#<id>` `` header line do not change.
 
+**Search before filing.** Before creating a feedback ticket, call `list_feedback` with
+`similar_to` set to the proposed ticket. Check related terms and the affected
+game or feature too. If the same work exists, do not create another ticket or
+start a second implementation. Report its ID, status, assigned fixer and actor,
+and any live claim. Distinguish assignment from a live lease. If
+`create_feedback` returns `created=false`, stop and inspect the matches.
+Never reword a duplicate to bypass the check. Clarify uncertain scope with
+the requester. Start only explicitly assigned work, verify the stored fixer
+and actor, and stop if a competing start wins. Respect existing leases and
+use the authorized handoff procedure before taking over.
+
 1. **Track the work.** Find the matching Game Arena feedback ticket or create
    one with the requested behavior and acceptance criteria. Mark it
    `in_progress`, verify the status and record its ID before making changes.
+   Never automatically take Open or Stalled feedback. Before a PR exists, use
+   [Pre-PR work](docs/feedback-mcp.md#pre-pr-work) only on explicit assignment.
+   Start `start_pre_pr_work` and send `renew_pre_pr_work` every 60 seconds while
+   working. Stop on denial or five-minute expiry and await manual reassignment.
+   On Draft creation, sync the PR and switch to its normal lifecycle claims.
    Reuse the same report through revisions. When filing a report, include the
    account provider in parentheses in the reporter name, such as
    `jayeshVenkat (GitHub)` or `<Name> (Google)`; `create_feedback` adds
@@ -72,6 +88,15 @@ older text mean the same thing. Tool names, arguments and the required
    `multiplayer`, `arena_shell` or `single_game`), an optional `game` slug
    (e.g. `fast_hoops`, `hyper_puck`), short lowercase `tags`, and a concise
    one-sentence reusable `learning` rule.
+   **Search for overlapping pull requests.** Before starting implementation or
+   opening a PR, inspect open and draft PRs for the same feedback ticket,
+   feature scope and changed files. Reuse a matching PR for follow-up commits
+   when its owner and the applicable lifecycle claim authorize the work.
+   Coordinate an authorized handoff before touching another owner's PR, and
+   move a ready PR to Draft through the claimed workflow before editing.
+   Keep distinct scopes separate and record the reason when creating a new PR.
+   After changes, run the required tests again and obtain independent review and
+   CI on the new head.
 2. **Start from current upstream main.** In the isolated clone, fetch the
    latest upstream `main` and create a dedicated branch from it. Preserve
    local edits and secrets. Commit locally and retain the branch through review.
@@ -109,6 +134,11 @@ older text mean the same thing. Tool names, arguments and the required
    whether the branch lives in a personal fork or in the upstream repository.
 
    - Always create the pull request as a **draft** (`draft: true`).
+   - To claim or renew `draft_build`, register the matching worker and
+     verify the [Build & Test requirements](docs/pr-lifecycle-claims.md#draft-claim-requirements).
+     The effective `build` role requires repository access, isolated
+     workspace write access and a reachable Docker daemon. A preview
+     outside Docker cannot satisfy this check. Fix stays separate.
    - Claim `draft_build` with `claim_pr_job` on the live draft head. Once
      finished, locally tested and pushed, mark the pull request **ready for
      review** under that claim without waiting for CI. Reserve `mark_ready`
@@ -152,12 +182,11 @@ older text mean the same thing. Tool names, arguments and the required
    passing CI and closing an unmerged PR do not qualify. Record the PR URL
    and implementation on the report, keep its learning metadata set, set it
    to `fixed` and verify the status.
-7. **Sync in order.** Fetch the latest upstream `main` and verify it contains
-   the merge. Fast-forward the fork's `main` if using a fork. In the isolated
-   clone, switch to `main`, confirm the branch and run
-   `git pull --ff-only origin main`. Verify upstream, the fork (if any) and
-   isolated `main` match. Stop and report divergence or conflicts. Never
-   force-push or discard local work.
+7. **Verify upstream main.** Use a clean isolated checkout of upstream
+   `main`. Verify it contains the merge commit and matches upstream before
+   testing and again before closing. If upstream advanced, repeat validation
+   on the new revision. Do not read or update a personal fork for validation.
+   Never force-push or discard local work.
 8. **Rebuild, visually verify and close.** For app changes, rebuild from
    the synced isolated `main` using the setup in step 3; any free local port
    is fine, leaving host port `8000` untouched. Check container
@@ -461,7 +490,7 @@ Full lease, fencing, generation and reconciliation semantics are in
   `post_merge_verification` job with `claim_pr_job` (`job_type: "post_merge_verification"`), using the merge commit
   SHA. If the claim is not acquired, do not run the verification on behalf of
   another holder and do not close the feedback item. Lock the applicable
-  `mark_fixed`, `sync_fork` and `close_feedback` actions with
+  `mark_fixed` and `close_feedback` actions with
   `begin_pr_action`, finish each verified action with `finish_pr_action`, renew
   with `renew_pr_claim` while working, and complete the job with
   `complete_pr_job` after the feedback item is closed and read back.

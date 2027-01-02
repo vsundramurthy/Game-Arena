@@ -489,8 +489,8 @@ async function exercise(browser, mobile) {
             github_login: "builder", actor: "chatgpt", performer_role: "maintainer", dropped_count: 1,
             reason: "convert_to_draft", updated_at: time(-5), duration_seconds: 81,
             timeline: [{ state: "draft", action: "backfill_github_opened_draft", at: time(-500), role: "system", duration: null }] },
-          ...["feedback_mismatch", "fixer_mismatch", "on_hold"].map((reason, n) => ({
-            state: "validation_requested", feedback_id: 442 + n, pr_number: 440 + n,
+          ...["feedback_mismatch", "fixer_mismatch"].map((reason, n) => ({
+            state: "unlinked", feedback_status: "fixed", feedback_id: 442 + n, pr_number: 440 + n,
             message: "Imported PR", reason, updated_at: time(-20), duration_seconds: null,
           })),
           { state: "draft_in_progress", feedback_status: "in_progress", feedback_id: 419, pr_number: 427, message: "Confirm the feedback actor",
@@ -499,10 +499,12 @@ async function exercise(browser, mobile) {
           { state: "feedback_in_progress", feedback_id: 417, pr_number: null, message: "Show claimed work on the dashboard",
             feedback_status: "in_progress", github_login: "builder", actor: "claude", performer_role: "contributor",
             fixer: "builder (GitHub)", claimed_at: time(-3900), author_phase: "implementing",
+            pre_pr_status: "active", last_heartbeat_at: time(-35), lease_expires_at: time(265),
             author_branch: "feat/417-a-long-branch-name-that-must-wrap-inside-a-narrow-phone-column",
             updated_at: time(-20), duration_seconds: null },
           { state: "feedback_in_progress", feedback_id: 401, pr_number: null, message: "A claim that was left behind",
             feedback_status: "in_progress", github_login: null, actor: "human", performer_role: null,
+            pre_pr_status: "stalled", last_heartbeat_at: time(-480), lease_expires_at: time(-180),
             fixer: "Ada (Google)", claimed_at: time(-(3 * 86400 + 7200)), author_phase: null, author_branch: null,
             updated_at: time(-30), duration_seconds: null },
           { state: "validation_in_progress", feedback_status: "fixed", feedback_id: 420, pr_number: 428,
@@ -513,14 +515,20 @@ async function exercise(browser, mobile) {
           { state: "closed", feedback_status: "closed", feedback_id: 425, pr_number: 433,
             message: "Superseded work", duration_seconds: null, updated_at: time(-120) },
         ];
+        rows.push({ state: "review_requested", feedback_status: "deployed", feedback_id: 998, pr_number: 998, message: "Pending checks",
+          updated_at: time(-10), reason: "prerequisites", blocker: "Missing current-head PR owner labels check.",
+          next_check_at: time(150) });
+        rows.push({ state: "unlinked", feedback_status: "deployed", feedback_id: 999, pr_number: null,
+          message: "Needs a PR link", updated_at: time(-10) });
         const filtered = rows.filter(row => {
+          if (selected === "pre_pr_active" || selected === "pre_pr_stalled") return selected === "pre_pr_" + row.pre_pr_status;
           if (selected === "pending") return ["in_progress", "fixed"].includes(row.feedback_status);
           if (["feedback_open", "feedback_closed"].includes(selected)) return selected === "feedback_" + row.feedback_status;
           return !selected || row.state === selected;
         });
         return route.fulfill({json:{server_time: time(0),
-          counts: {validation_requested:3,feedback_in_progress:2,change_requested:1,draft_in_progress:1,validation_in_progress:1,open:1,cancelled:2,closed:1},
-          feedback_counts: {open:1,pending:obsoleteClosed ? 6 : 7,closed:obsoleteClosed ? 2 : 1,in_progress:obsoleteClosed ? 5 : 6,fixed:1},
+          counts: {unlinked:3,review_requested:1,feedback_in_progress:2,pre_pr_active:1,pre_pr_stalled:1,change_requested:1,draft_in_progress:1,validation_in_progress:1,open:1,cancelled:2,closed:1},
+          feedback_counts: {open:1,pending:obsoleteClosed ? 8 : 9,closed:obsoleteClosed ? 2 : 1,in_progress:obsoleteClosed ? 5 : 6,fixed:3},
           total: filtered.length, rows: filtered}});
       }
       if (path === "/api/dev/git-workflow") {
@@ -748,12 +756,13 @@ async function exercise(browser, mobile) {
     await press(page.locator("#developer-tool-pr-dashboard"));
     const dash = page.locator("#dev-pr-dashboard");
     await dash.locator("article").first().waitFor();
+    await dash.getByText(/Live · 15s/).waitFor();
     const dashboardFilter = state => dash.locator(`button[data-state="${state}"]`);
     await dash.getByText("Pending · 7").waitFor();
     assert.equal(await dashboardFilter("pending").getAttribute("aria-pressed"), "true");
     assert.equal(await dashboardFilter("cancelled").count(), 0);
     assert.equal(await dash.locator("article").count(), 7);
-    assert.equal(await dash.locator("section button").count(),14);
+    assert.equal(await dash.locator("section button").count(),16);
     await dash.getByText(/@dev · astra · contributor/).waitFor();
     await dash.getByText("Verify the production fix").waitFor();
     assert.equal(await dash.getByText("Agent Working", {exact:true}).count(), 2);
@@ -791,15 +800,14 @@ async function exercise(browser, mobile) {
       await assertLayout(page,dash,"landscape dashboard");
       await page.setViewportSize(size);
     }
-    await press(dash.locator('button[data-state="validation_requested"]'));
+    await press(dash.locator('button[data-state="unlinked"]'));
     const imported = dash.locator("article").filter({ hasText: "PR #440" });
-    await imported.getByText("Validation blocked", { exact: true }).waitFor();
-    assert.match(await imported.innerText(), /Verify which feedback item/);
+    await imported.getByText("History only", { exact: true }).waitFor();
+    assert.match(await imported.innerText(), /Imported history; no validation queued/);
     const fixer = dash.locator("article").filter({ hasText: "PR #441" });
-    assert.match(await fixer.innerText(), /Validation blocked/);
-    assert.match(await fixer.innerText(), /Verify the assigned fixer/);
-    await dash.getByText("On hold", { exact: true }).waitFor();
-    assert.equal(await dash.getByText("No active claim", { exact: true }).count(), 3);
+    assert.match(await fixer.innerText(), /History only/);
+    assert.match(await fixer.innerText(), /Imported history; no validation queued/);
+    assert.equal(await dash.getByText("No active claim", { exact: true }).count(), 2);
     await press(imported.locator("button"));
     await imported.locator("li").filter({ hasText: "PR merged" }).waitFor();
     await press(imported.locator("summary").filter({ hasText: "Review" }));
@@ -811,20 +819,29 @@ async function exercise(browser, mobile) {
     assert.deepEqual(await dash.locator("section button").evaluateAll(all => all.slice(0, 4).map(b => b.dataset.state)),
       ["open", "pending", "closed", "feedback_in_progress"]);
     await dashboardFilter("pending").getByText("6 in progress + 1 fixed", {exact:true}).waitFor();
-    await dashboardFilter("feedback_in_progress").getByText("Claimed, no PR yet · Included in Pending", {exact:true}).waitFor();
+    await dashboardFilter("feedback_in_progress").getByText("Included in Pending", {exact:true}).waitFor();
+    for (const [status, id] of [["active",417], ["stalled",401]]) {
+      const control = dashboardFilter("pre_pr_" + status);
+      assert.equal(await control.locator("b").innerText(),"1");
+      await press(control);
+      await dash.getByRole("heading", {name: new RegExp(status + " pre-PR work · 1","i")}).waitFor();
+      assert.equal(await dash.locator("article").count(),1);
+      await dash.locator("article").getByText(new RegExp("Feedback #" + id)).waitFor();
+    }
     await press(dashboardFilter("feedback_in_progress"));
-    await dash.getByText("Feedback in progress · 2").waitFor();
+    await dash.getByText("Pre-PR Work · 2").waitFor();
     const freshClaim = dash.locator("article").filter({hasText:"Feedback #417"});
     const oldClaim = dash.locator("article").filter({hasText:"Feedback #401"});
-    for (const text of ["Build and open a draft", "@builder · claude · contributor", "Claimed 1h 5m ago"])
+    for (const text of ["Build and open a draft", "@builder · claude · contributor", "Claimed 1h 5m ago", "Pre-PR · Active", "Last heartbeat 35s ago"])
       await freshClaim.getByText(text, {exact:true}).waitFor();
     await freshClaim.getByText(/^Coding · feat\/417-/).waitFor();
     assert.equal(await freshClaim.locator(".prdash-drop").count(), 0);
     await oldClaim.locator(".prdash-drop").getByText("Claimed 3d 2h ago · Old claim", {exact:true}).waitFor();
-    await oldClaim.getByText("Ada (Google) · human", {exact:true}).waitFor();
+    for (const text of ["Ada (Google) · human", "Pre-PR · Stalled", "Last heartbeat 8m 0s ago", "Await manual restart"])
+      await oldClaim.getByText(text, {exact:true}).waitFor();
     assert.equal(await dash.getByText(/Start a draft|Awaiting Agent|Agent Working/).count(), 0);
     await press(oldClaim.locator(".prdash-item"));
-    await oldClaim.getByText(/Claimed, with no linked PR yet/).waitFor();
+    await oldClaim.getByText(/explicitly restarts or reassigns/).waitFor();
     await assertLayout(page, dash, label+" feedback in progress");
     await page.screenshot({path:"dashboard-feedback-"+label+".png",animations:"disabled"});
     if(mobile) {
@@ -836,9 +853,12 @@ async function exercise(browser, mobile) {
     await press(dash.locator('[data-state="validation_requested"]'));
     await dash.getByText("No items in this state.").waitFor();
     await press(dash.getByRole("button",{name:"Show all"}));
-    await dash.getByText("All work · 12").waitFor();
+    await dash.getByText("All work · 13").waitFor();
+    await dash.getByText("Missing current-head PR owner labels check.").waitFor();
+    await press(dash.locator('button[data-state="unlinked"]'));
+    await dash.getByText("No linked PR job").waitFor();
     await press(dashboardFilter("pending"));
-    await dash.getByText("Pending · 7").waitFor();
+    await dash.getByText("Pending · 9").waitFor();
     await press(dash.locator(".prdash-item").filter({hasText:"PR #432"}));
     const closeObsolete = dash.getByRole("button", {name:"Close as obsolete"});
     assert.equal(await closeObsolete.count(), 0);
