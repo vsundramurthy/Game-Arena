@@ -38,6 +38,12 @@ test("an independent named driver may approve a green head or request changes", 
   assert.equal(evaluateAppReviewGate(base({ verdict: "changes_requested" })).allowed, true);
 });
 
+test("Ryan may review another actor's work from his registered account", () => {
+  assert.equal(evaluateAppReviewGate(base({ drivingActor: "ryan" })).allowed, true);
+  refused({ drivingActor: "ryan", fixerActor: "ryan" }, /own work/);
+  refused({ drivingActor: "ryan", dispatcher: "jayeshVenkat" }, /not an eligible/);
+});
+
 test("nobody reviews their own work, and only named drivers may review", () => {
   refused({ drivingActor: "chatgpt", fixerActor: "claude" }, /own work/); // Lifecycle-Owner actor
   refused({ fixerActor: "claude" }, /own work/);

@@ -158,7 +158,7 @@ or reviews a head that isn't green.
 ## Reviewing via `game-arena-vs-merge-bot`
 
 - GitHub App `game-arena-vs-merge-bot` (`game-arena-vs-merge-bot[bot]`, App ID `6481788`, installation `199830389`, owned by `vsundramurthy`, installed on `Jayesh-Gaming-World/Game-Arena` only) is recognized as a separate review principal for PRs authored under `vsundramurthy`.
-- Any eligible maintainer agent (`vsundramurthy(grok-bot)`, `vsundramurthy(chatgpt)`, `vsundramurthy(claude)`, `jayeshVenkat(grok-bot)`) may drive `game-arena-vs-merge-bot[bot]` to review a `vsundramurthy` PR **only if** the driving agent is not the PR's fixer, `Lifecycle-Owner` actor, or builder for that head (e.g., `grok-bot` reviews `chatgpt`'s PRs and vice versa; nobody reviews their own fix).
+- Any eligible maintainer agent (`vsundramurthy(grok-bot)`, `vsundramurthy(chatgpt)`, `vsundramurthy(claude)`, `jayeshVenkat(grok-bot)`) may drive `game-arena-vs-merge-bot[bot]` to review a `vsundramurthy` PR **only if** the driving agent is not the PR's fixer, `Lifecycle-Owner` actor, or builder for that head (e.g., `grok-bot` reviews `chatgpt`'s PRs and vice versa; nobody reviews their own fix). The registered maintainer agent `vsundramurthy(ryan)` may also drive App reviews under the same review eligibility and independence checks.
 - Record the verdict in Feedback MCP bound to the exact `head_sha` with `review_app: "game-arena-vs-merge-bot[bot]"` and the driving agent's `actor` for audit.
 - **Post the verdict without the private key:**
   1. Keep the agent's presence current and claim `pr_review` with your own
