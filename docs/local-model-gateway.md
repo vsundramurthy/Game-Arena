@@ -364,8 +364,44 @@ Each account can run up to four short-lived shadow sessions. The gateway
 shows as offline when its heartbeat expires. Expired claims can be recovered and
 an old worker cannot submit a result after takeover. Each pending request
 expires after 30 minutes. Results are available to the requesting actor on
-the authenticated account for up to 24 hours. The shadow reads the PR diff
-and returns text. It has no editing, publishing or merge tools.
+the authenticated account for up to 24 hours. A `code-review` shadow reads the PR
+diff and returns text. It has no editing, publishing or merge tools.
+
+#### Give a job to an agent profile
+
+A shadow can also work as a saved agent profile and finish a job on one PR.
+Call `request_shadow` with `profile` (for example `chatgpt`) and one of these
+skills:
+
+| Skill | What the profile does |
+|---|---|
+| `fix` | Claims the requested change, edits and tests the PR, pushes and marks it ready |
+| `review` | Claims the exact head and submits an App verdict |
+| `merge` | Checks the gates and merges the approved, green head through the App |
+| `validate` | Tests the merged PR on `main` and closes its feedback ticket |
+
+`ping_shadow_gateway` lists the profiles that an online gateway offers. A
+profile is offered when it is registered, switched on where the portal has a
+switch, and has both Game Arena and GitHub permissions set to run without
+asking. Keep either one on "ask" to keep a profile out of shadow jobs.
+
+- The request stands in for the confirmation click on the publishing tools that
+  the job needs. Every other tool that asks for confirmation is refused.
+- The job can change only the requested PR.
+- The normal claim, independence, CI, review and merge rules still apply. An
+  agent cannot review its own work.
+- One profile does one job at a time. Other jobs for it stay queued.
+- A job counts as completed only when its last step succeeded: the PR was marked
+  ready, the verdict was posted, the merge was verified or the ticket was closed.
+  Anything else is reported as blocked with the reason.
+- A job can run for 25 minutes. An interrupted job expires and is not replayed.
+  Check the PR, then send a new request.
+
+`get_shadow_result` returns each step with its time and outcome while the job
+runs, then the result. In the portal, use **Shadow Agent Log** above **Back to
+prompt** to see every shadow on your account: the agent, job, PR, who asked, how
+long it took, each step and the result. Job records stay for 30 days. Steps name the tool only. They never
+contain arguments, file contents or command output.
 
 Only one queued or running request can target the same PR and shadow actor
 on an account. A duplicate from the original requester returns its existing

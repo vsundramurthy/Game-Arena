@@ -89,7 +89,7 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
                     "messages": [{"role": "user", "content": prompt}],
                 })))
 
-            bridge = asyncio.create_task(serve_shadow_bridge(router, prepare_shadow))
+            bridge = asyncio.create_task(serve_shadow_bridge(router, prepare_shadow, prepare_chat))
         try:
             yield
         finally:

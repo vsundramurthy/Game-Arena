@@ -400,8 +400,8 @@ TOOLS.extend(
     for item in agent_work.TOOL_DEFINITIONS
 )
 TOOLS.extend(
-    _tool(name, title, title, _schema(properties, tuple(key for key in properties if key != "head_sha")),
-          WRITE, read_only=name in {"get_shadow_result", "list_my_shadow_requests", "ping_shadow_gateway"})
+    _tool(name, title, title, _schema(properties, tuple(key for key in properties if key not in shadow_requests.OPTIONAL.get(name, ()))),
+          WRITE, read_only=name in {"get_shadow_result", "list_my_shadow_requests", "ping_shadow_gateway", "read_shadow_log"})
     for name, (title, properties) in shadow_requests.TOOLS.items()
 )
 AGENT_MANAGEMENT_TOOL_NAMES = frozenset(item["name"] for item in agent_management.TOOL_DEFINITIONS)

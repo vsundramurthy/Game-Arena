@@ -9,26 +9,21 @@ from app.gateway_tools import _ARENA
 from app.model_gateway import create_gateway
 
 
-def test_shadow_portal_uses_the_selected_requester_and_keeps_results_out_of_the_list():
+def test_log_shows_every_agent_on_the_account_and_needs_the_page_token():
+    entries = [{"request_id": 2, "requester": "claude", "profile": "chatgpt", "skill": "review", "status": "running"}]
+    detail = {"request_id": 2, "steps": [{"tool": "github_claim_review"}], "result": None}
+    replies = {(): {"gateway": {"online": True}, "entries": entries}, ("request_id",): {"entry": detail}}
+
     async def call(method, *, name, arguments):
-        assert method == "tools/call" and arguments["environment"] == "local"
-        if name == "ping_shadow_gateway":
-            return {"structuredContent": {"online": True, "available_slots": 4}}
-        if name == "list_my_shadow_requests":
-            assert arguments["actor"] == "ryan"
-            return {"structuredContent": {"requests": [{"request_id": 2, "pr_number": 532,
-                    "status": "completed", "request": "private prompt", "result": "private result"}]}}
-        assert name == "get_shadow_result" and arguments["request_id"] == 2
-        if arguments["actor"] != "ryan":
+        assert (method, name) == ("tools/call", "read_shadow_log")
+        if arguments.get("request_id") == 9:
             return {"isError": True}
-        return {"structuredContent": {"status": "completed", "result": "private result"}}
+        return {"structuredContent": replies[tuple(arguments)]}
 
     rpc = AsyncMock(side_effect=call)
-    session = SimpleNamespace(url=f"{_ARENA}/mcp", rpc=rpc)
-    router = SimpleNamespace(
-        store=SimpleNamespace(profiles=lambda: [{"actor": "ryan"}, {"actor": "sam"}, {"actor": "chatgpt"}]),
-        tools=SimpleNamespace(session=AsyncMock(return_value=({"write": True}, session, []))),
-    )
+    row = {"write": True, "enabled": True}
+    router = SimpleNamespace(tools=SimpleNamespace(rows={"arena": row}, session=AsyncMock(
+        return_value=(row, SimpleNamespace(url=f"{_ARENA}/mcp", rpc=rpc), []))))
 
     def browser_request(request):
         if request.headers.get("x-gateway-csrf") != "test-csrf":
@@ -37,26 +32,19 @@ def test_shadow_portal_uses_the_selected_requester_and_keeps_results_out_of_the_
     app = FastAPI()
     install_shadow_portal(app, router, browser_request)
     with TestClient(app) as client:
-        url = "/local/shadow-requests"
-        headers = {"x-gateway-csrf": "test-csrf"}
+        url, headers = "/local/shadow-requests", {"x-gateway-csrf": "test-csrf"}
         assert client.post(url).status_code == 403
-        assert client.post(url, headers=headers).json()["profiles"] == ["ryan", "sam"]
-        assert client.post(url, params={"actor": "unregistered"}, headers=headers).status_code == 404
+        assert client.post(url + "/result", params={"request_id": 2}).status_code == 403
         rpc.assert_not_awaited()
-
-        queue = client.post(url, params={"actor": "ryan"}, headers=headers).json()
-        assert queue["gateway"]["online"] is True
-        assert queue["requests"][0]["request_id"] == 2
-        assert "request" not in queue["requests"][0] and "result" not in queue["requests"][0]
-        result_url = url + "/result"
-        request = {"actor": "ryan", "request_id": 2}
-        assert client.post(result_url, params=request).status_code == 403
-        assert client.post(result_url, params=request, headers=headers).json()["result"] == "private result"
-        denied = client.post(result_url, params={**request, "actor": "sam"}, headers=headers)
-        assert denied.status_code == 502 and "private result" not in denied.text
+        assert client.post(url, headers=headers).json()["entries"] == entries
+        assert client.post(url + "/result", params={"request_id": 2}, headers=headers).json() == detail
+        denied = client.post(url + "/result", params={"request_id": 9}, headers=headers)
+        assert denied.status_code == 502 and "chatgpt" in denied.json()["detail"]
+        row["write"] = False
+        assert client.post(url, headers=headers).status_code == 409
 
 
-def test_shadow_queue_route_takes_precedence_over_generic_gateway_settings(tmp_path):
+def test_log_routes_take_precedence_over_generic_gateway_settings(tmp_path):
     origin = "http://127.0.0.1:8765"
     app = create_gateway(8765, tmp_path / "gateway.json")
     with TestClient(app, base_url=origin) as client:
@@ -64,4 +52,5 @@ def test_shadow_queue_route_takes_precedence_over_generic_gateway_settings(tmp_p
         session = client.get("/local/session").json()
         headers = {"Origin": origin, "X-Gateway-CSRF": session["csrf"]}
         response = client.post("/local/shadow-requests", headers=headers)
-        assert response.status_code == 200 and response.json()["profiles"] == []
+        assert response.status_code == 409 and "Connect Game Arena" in response.json()["detail"]
+        assert 'id="shadow-agent-log"' in client.get("/").text

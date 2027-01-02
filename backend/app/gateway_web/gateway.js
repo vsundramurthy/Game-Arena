@@ -1177,6 +1177,7 @@ byId("sidebar-agent").onchange = event => {
 };
 byId("configure-agent").onclick = configureAgent;
 byId("authorize-agent").onclick = () => connectArena(true);
+byId("shadow-agent-log").onclick = () => { location.href = "/shadow-requests"; };
 byId("back-to-prompt").onclick = () => {
   if (narrow.matches) sidebar(false);
   prompt.focus();

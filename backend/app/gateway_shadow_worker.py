@@ -1,4 +1,4 @@
-"""Opt-in outbound bridge. A shadow can only read a PR and return text."""
+"""Opt-in outbound bridge. A review shadow only reads. A profile job runs in gateway_shadow_jobs."""
 import asyncio
 from contextlib import aclosing
 import json
@@ -11,12 +11,15 @@ from fastapi import HTTPException
 
 from app.gateway_auth import GatewayAuthError
 from app.gateway_inference import GatewayInferenceError
+from app.gateway_shadow_jobs import offered, run_job
 from app.gateway_tools import _ARENA
 from app.shadow_skills import ACTOR, MAX_CONCURRENT, MODEL, SKILLS
 
 log = logging.getLogger(__name__)
 MAX_DIFF = 24000
 WORK_TIMEOUT = 110
+REPORT_SECONDS = 2
+RENEW_SECONDS = 45
 
 
 class ShadowUnavailable(ValueError):
@@ -128,7 +131,7 @@ async def complete(session, workspace, job, prepare, publish=None):
         log.warning("Could not return one private shadow result. Its lease will expire.")
 
 
-async def publish_result(router, first_row, first_session, account_id, deadline, **result):
+async def publish_result(router, first_row, first_session, account_id, deadline, *, tool="finish_shadow", **result):
     row, session = first_row, first_session
     while asyncio.get_running_loop().time() < deadline:
         try:
@@ -140,7 +143,7 @@ async def publish_result(router, first_row, first_session, account_id, deadline,
                     identity = await rpc(session, "who_am_i")
                     if identity.get("id") != account_id:
                         raise ShadowUnavailable("The account changed before returning the private result.")
-                await rpc(session, "finish_shadow", **result)
+                await rpc(session, tool, **result)
                 return
         except (HTTPException, httpx.HTTPError):
             session = None
@@ -148,7 +151,31 @@ async def publish_result(router, first_row, first_session, account_id, deadline,
     raise ShadowUnavailable("The result could not be delivered before its lease expired.")
 
 
-async def serve_shadow_bridge(router, prepare):
+async def complete_job(runtime, job, prepare, publish):
+    """Run a claimed profile job while reporting its steps. Stop if the request lease is lost."""
+    proof = {key: job[key] for key in ("request_id", "lease_token")}
+    turns = []
+    work = asyncio.create_task(run_job(runtime, job, prepare, turns.append))
+    sent, renewed = None, 0
+    clock = asyncio.get_running_loop().time
+    try:
+        while True:
+            steps = turns[0].timeline() if turns else []
+            if steps != sent or clock() - renewed > RENEW_SECONDS:
+                await publish(deadline=clock() + 120, tool="report_shadow_progress", **proof, steps=steps)
+                sent, renewed = steps, clock()
+            if work.done():
+                break
+            await asyncio.wait({work}, timeout=REPORT_SECONDS)
+        await publish(deadline=clock() + 120, **proof, **work.result())
+    except (HTTPException, httpx.HTTPError, ShadowUnavailable, TimeoutError):
+        log.warning("Could not report one shadow job. Its request lease will expire.")
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+
+async def serve_shadow_bridge(router, prepare, prepare_job=None):
     retry = 2
     worker_id = secrets.token_hex(16)
     required = {"claim_shadow", "finish_shadow", "heartbeat_shadow_gateway"}
@@ -169,7 +196,10 @@ async def serve_shadow_bridge(router, prepare):
                     raise ShadowUnavailable("The gateway workspace and MCP must use the same GitHub account.")
                 probe = await prepare(MODEL, "Check Luna availability.")
                 await probe.aclose()
-                await serve_session(router, row, session, workspace, prepare, worker_id, jobs, result["id"])
+                # An older server rejects job fields, so offer profiles only when it can track steps.
+                tracks = any(tool.get("name") == "report_shadow_progress" for tool in tools)
+                await serve_session(router, row, session, workspace, prepare, worker_id, jobs, result["id"],
+                                    prepare_job=prepare_job if tracks else None)
                 retry = 2
             except (HTTPException, httpx.HTTPError, GatewayAuthError, GatewayInferenceError, ValueError, KeyError, TypeError):
                 log.info("Private shadow bridge unavailable. Reconnecting in %s seconds.", retry)
@@ -181,7 +211,8 @@ async def serve_shadow_bridge(router, prepare):
         await asyncio.gather(*jobs, return_exceptions=True)
 
 
-async def serve_session(router, row, session, workspace, prepare, worker_id, jobs, account_id):
+async def serve_session(router, row, session, workspace, prepare, worker_id, jobs, account_id,
+                        *, prepare_job=None):
     try:
         while router.tools.rows.get("arena") is row and row["expires"] > time.time() + 60:
             for task in tuple(jobs):
@@ -189,7 +220,8 @@ async def serve_session(router, row, session, workspace, prepare, worker_id, job
                     jobs.remove(task)
                     if not task.cancelled() and task.exception() is not None:
                         log.warning("One private shadow task failed.")
-            await rpc(session, "heartbeat_shadow_gateway", worker_id=worker_id, online=True)
+            offer = {"profiles": offered(router.agents)} if prepare_job else {}
+            await rpc(session, "heartbeat_shadow_gateway", worker_id=worker_id, online=True, **offer)
             if len(jobs) >= MAX_CONCURRENT:
                 await asyncio.wait(jobs, timeout=15, return_when=asyncio.FIRST_COMPLETED)
                 continue
@@ -200,12 +232,16 @@ async def serve_session(router, row, session, workspace, prepare, worker_id, job
                 continue
             while len(jobs) < MAX_CONCURRENT and router.tools.rows.get("arena") is row:
                 deadline = asyncio.get_running_loop().time() + 170
-                job = (await rpc(session, "claim_shadow")).get("job")
+                job = (await rpc(session, "claim_shadow", **({"worker_id": worker_id} if prepare_job else {}))).get("job")
                 if not job:
                     break
                 async def publish(*, deadline=deadline, **result):
                     await publish_result(router, row, session, account_id, deadline, **result)
-                jobs.add(asyncio.create_task(complete(session, workspace, job, prepare, publish)))
+                if job.get("profile"):
+                    task = complete_job(router.agents, job, prepare_job, publish)
+                else:
+                    task = complete(session, workspace, job, prepare, publish)
+                jobs.add(asyncio.create_task(task))
     finally:
         try:
             async with asyncio.timeout(4):

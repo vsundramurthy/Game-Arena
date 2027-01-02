@@ -3,50 +3,47 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Shadow Requests · Game Arena Agent Portal</title>
+  <title>Shadow Agent Log · Game Arena Agent Portal</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/shadow-requests/assets/shadow-requests.css">
   <script defer src="/shadow-requests/assets/shadow-requests.js"></script>
 </head>
 <body>
   <header><div class="bar"><a href="/">← Agent Portal</a></div></header>
   <main>
-    <h1>Shadow Requests</h1>
-    <section class="health" aria-label="Gateway health">
-      <div><span>Shadow bridge</span><strong id="online">—</strong></div>
-      <div><span>Accepting jobs</span><strong id="accepting">—</strong></div>
-      <div><span>Running across gateway</span><strong id="active">—</strong></div>
-      <div><span>Free slots</span><strong id="slots">—</strong></div>
-    </section>
+    <h1>Shadow Agent Log</h1>
+    <p id="gateway" role="status">Checking the gateway…</p>
     <div class="controls">
-      <label>Requesting agent<select id="actor" disabled></select></label>
+      <label>Agent<select id="agent"><option value="">All agents</option></select></label>
+      <label>Job<select id="job">
+        <option value="">All jobs</option>
+        <option value="fix">Fix</option><option value="review">Review</option>
+        <option value="merge">Merge</option><option value="validate">Validate</option>
+        <option value="code-review">Private review</option>
+      </select></label>
       <label>Status<select id="filter">
         <option value="">All statuses</option>
-        <option value="queued">Queued</option><option value="running">Running</option>
-        <option value="completed">Completed</option><option value="blocked">Blocked</option>
+        <option value="running">Running</option><option value="queued">Queued</option>
+        <option value="completed">Completed</option><option value="blocked">Not finished</option>
         <option value="expired">Expired</option>
       </select></label>
-      <button id="refresh" type="button" disabled>Refresh</button>
-      <small id="count" aria-live="polite"></small>
+      <small id="count"></small>
     </div>
-    <p id="status" role="status">Loading shadow requests…</p>
-    <section id="queue" aria-label="Private shadow requests" hidden>
-      <div class="columns heading" aria-hidden="true">
-        <span>Request</span><span>Status</span><span>Shadow agent</span><span>Created</span><span></span>
-      </div>
-      <div id="rows"></div>
-    </section>
+    <p id="status" role="status">Loading the log…</p>
+    <div id="log"></div>
   </main>
-  <template id="request">
+  <template id="entry">
     <article>
-      <div class="columns">
-        <div><a class="pr" target="_blank" rel="noopener noreferrer"></a><small class="request-id"></small></div>
+      <button class="entry" type="button" aria-expanded="false">
+        <time class="when"></time>
+        <span class="what"><strong class="title"></strong><small class="context"></small></span>
         <span class="badge"></span>
-        <div class="shadow"><span class="worker"></span><small class="model"></small></div>
-        <small class="created"></small>
-        <button class="details" type="button" aria-expanded="false">Details</button>
-      </div>
-      <section class="result" hidden>
-        <strong>Private result</strong><small class="head"></small><p class="result-text"></p>
+      </button>
+      <section class="detail" hidden>
+        <p class="links"><a class="pr" target="_blank" rel="noopener noreferrer"></a></p>
+        <h3>Request</h3><p class="note"></p>
+        <div class="timeline" hidden><h3>Steps</h3><ol class="steps"></ol></div>
+        <h3>Result</h3><p class="result-text"></p>
       </section>
     </article>
   </template>

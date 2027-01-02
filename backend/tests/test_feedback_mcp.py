@@ -21,7 +21,8 @@ CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest())
 EXPECTED_AGENT_WORK_TOOLS = {
     "register_agent", "agent_heartbeat", "list_agents", "list_agent_requests", "get_agent_request",
     "create_agent_request", "claim_agent_request", "renew_agent_claim", "update_agent_request",
-    "request_shadow", "get_shadow_result", "claim_shadow", "finish_shadow",
+    "request_shadow", "get_shadow_result", "claim_shadow", "finish_shadow", "report_shadow_progress",
+    "read_shadow_log",
     "list_my_shadow_requests",
     "ping_shadow_gateway", "heartbeat_shadow_gateway",
     "submit_agent_result", "release_agent_request", "close_agent_request",

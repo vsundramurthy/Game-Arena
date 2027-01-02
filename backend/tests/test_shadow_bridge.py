@@ -54,7 +54,7 @@ def test_private_boundary_dedup_and_fenced_recovery(shadow_db):
     assert shadow_requests.dispatch("request_shadow", {**ARGS, "request_key": "new-chat"}, ALICE)["request_id"] == rid
     other_actor = {"actor": "sam", "environment": "cloud"}
     register(ALICE, other_actor)
-    with pytest.raises(shadow_requests.ShadowRequestError, match="already has an active ChatGPT shadow"):
+    with pytest.raises(shadow_requests.ShadowRequestError, match="already has an active shadow"):
         shadow_requests.dispatch("request_shadow", {**ARGS, **other_actor}, ALICE)
     assert shadow_requests.dispatch("list_my_shadow_requests", CALLER, BOB)["requests"] == []
     listed = shadow_requests.dispatch("list_my_shadow_requests", CALLER, ALICE)["requests"]
@@ -78,7 +78,7 @@ def test_gateway_ping_reports_four_slots_and_offline_expiry(shadow_db):
         return shadow_requests.dispatch("ping_shadow_gateway", CALLER, identity)
 
     assert ping() == {"online": False, "accepting_jobs": False, "active_jobs": 0,
-                      "capacity": 4, "available_slots": 0}
+                      "capacity": 4, "available_slots": 0, "profiles": []}
     shadow_requests.dispatch("heartbeat_shadow_gateway", {"worker_id": "a" * 32, "online": True}, ALICE)
     assert ping()["available_slots"] == 4
     assert not ping(BOB)["online"]
@@ -90,7 +90,7 @@ def test_gateway_ping_reports_four_slots_and_offline_expiry(shadow_db):
     jobs = [shadow_requests.dispatch("claim_shadow", {}, ALICE)["job"] for _ in range(4)]
     assert len({job["session_id"] for job in jobs}) == 4
     assert ping() == {"online": True, "accepting_jobs": False, "active_jobs": 4,
-                      "capacity": 4, "available_slots": 0}
+                      "capacity": 4, "available_slots": 0, "profiles": []}
     waiting = shadow_requests.dispatch("request_shadow", {**ARGS, "pr_number": 533, "request_key": "job-4"}, ALICE)
     assert "online and busy" in waiting["message"]
     assert shadow_requests.dispatch("claim_shadow", {}, ALICE)["job"] is None
@@ -116,6 +116,107 @@ def test_simultaneous_requests_for_one_pr_converge_on_one_job(shadow_db):
     assert sorted(receipt["existing"] for receipt in receipts) == [False, True]
     assert shadow_requests.dispatch("claim_shadow", {}, ALICE)["job"]["pr_number"] == 529
     assert shadow_requests.dispatch("claim_shadow", {}, ALICE)["job"] is None
+
+
+JOB = {**CALLER, "pr_number": 529, "skill": "review", "profile": "chatgpt",
+       "request": "Review the queue change", "request_key": "job-529"}
+WORKER = "e" * 32
+STEP = {"tool": "github_claim_review", "status": "done", "started_at": "2027-01-02T10:00:00+00:00", "duration_ms": 90}
+
+
+def offer(*profiles, worker=WORKER):
+    shadow_requests.dispatch("heartbeat_shadow_gateway", {
+        "worker_id": worker, "online": True, "profiles": list(profiles)}, ALICE)
+
+
+def claim(worker=WORKER):
+    return shadow_requests.dispatch("claim_shadow", {"worker_id": worker} if worker else {}, ALICE)["job"]
+
+
+def test_profile_job_needs_an_online_gateway_that_offers_the_profile(shadow_db):
+    def refused(match, **changes):
+        with pytest.raises(shadow_requests.ShadowRequestError, match=match):
+            shadow_requests.dispatch("request_shadow", {**JOB, **changes}, ALICE)
+
+    refused("No online gateway offers the chatgpt profile. Offered now: none")
+    offer("chatgpt", "ryan")
+    refused("other than the shadow", profile="claude")
+    refused("need a profile", profile=None)
+    refused("supported skill", skill="code-review")
+    assert shadow_requests.dispatch("ping_shadow_gateway", CALLER, ALICE)["profiles"] == ["chatgpt", "ryan"]
+    shadow_requests.dispatch("request_shadow", JOB, ALICE)
+    refused("still doing another job", skill="merge", request_key="merge-529")
+    # An older gateway sends no worker ID. It never receives a job it cannot run.
+    assert claim(worker=None) is None and claim(worker="f" * 32) is None
+    job = claim()
+    assert (job["profile"], job["skill"]) == ("chatgpt", "review")
+
+
+def test_profile_runs_one_job_at_a_time_and_an_interrupted_job_is_never_replayed(shadow_db):
+    offer("chatgpt")
+    first = shadow_requests.dispatch("request_shadow", JOB, ALICE)["request_id"]
+    shadow_requests.dispatch("request_shadow", {**JOB, "pr_number": 530, "request_key": "job-530"}, ALICE)
+    assert claim()["request_id"] == first
+    assert claim() is None and not shadow_requests.pending(ALICE)
+    with get_connection() as conn:
+        conn.execute("UPDATE shadow_requests SET lease_expires_at = now() - interval '1 second' "
+                     "WHERE request_id = %s", (first,))
+    assert claim()["pr_number"] == 530
+    lost = shadow_requests.dispatch("get_shadow_result", {**CALLER, "request_id": first}, ALICE)
+    assert lost["status"] == "expired"
+
+
+def test_job_steps_are_tracked_renewed_private_and_kept_for_thirty_days(shadow_db):
+    offer("chatgpt")
+    rid = shadow_requests.dispatch("request_shadow", JOB, ALICE)["request_id"]
+    job = claim()
+    proof = {"request_id": rid, "lease_token": job["lease_token"]}
+    with get_connection() as conn:
+        conn.execute("UPDATE shadow_requests SET lease_expires_at = now() + interval '5 seconds'")
+    for _ in range(2):  # A repeated delivery does not duplicate steps.
+        shadow_requests.dispatch("report_shadow_progress", {**proof, "steps": [STEP]}, ALICE)
+    with get_connection() as conn:
+        assert conn.execute("SELECT lease_expires_at > now() + interval '2 minutes' AS renewed "
+                            "FROM shadow_requests").fetchone()["renewed"]
+    with pytest.raises(shadow_requests.ShadowRequestError, match="ISO start time"):
+        shadow_requests.dispatch("report_shadow_progress", {**proof, "steps": [{**STEP, "started_at": "x"}]}, ALICE)
+    with pytest.raises(shadow_requests.ShadowRequestError, match="lease expired"):
+        shadow_requests.dispatch("report_shadow_progress", {**proof, "steps": []}, BOB)
+    shadow_requests.dispatch("finish_shadow", {**proof, "outcome": "completed", "head_sha": HEAD,
+                                               "result": "Reviewed PR #529"}, ALICE)
+    with pytest.raises(shadow_requests.ShadowRequestError, match="lease expired"):
+        shadow_requests.dispatch("report_shadow_progress", {**proof, "steps": []}, ALICE)
+    with get_connection() as conn:
+        conn.execute("UPDATE shadow_requests SET created_at = now() - interval '29 days'")
+    row = shadow_requests.dispatch("get_shadow_result", {**CALLER, "request_id": rid}, ALICE)
+    assert row["steps"] == [STEP] and row["actor"] == "chatgpt" and row["mode"] == "job"
+    assert shadow_requests.dispatch("list_my_shadow_requests", CALLER, ALICE)["requests"][0]["profile"] == "chatgpt"
+    with get_connection() as conn:
+        conn.execute("UPDATE shadow_requests SET created_at = now() - interval '31 days'")
+    assert shadow_requests.dispatch("list_my_shadow_requests", CALLER, ALICE)["requests"] == []
+
+
+def test_log_covers_every_requester_on_the_account_and_no_other_account(shadow_db):
+    offer("chatgpt")
+    other = {"actor": "sam", "environment": "cloud"}
+    register(ALICE, other)
+    rid = shadow_requests.dispatch("request_shadow", JOB, ALICE)["request_id"]
+    shadow_requests.dispatch("request_shadow", {**ARGS, **other, "pr_number": 530}, ALICE)
+    job = claim()
+    shadow_requests.dispatch("report_shadow_progress", {
+        "request_id": rid, "lease_token": job["lease_token"],
+        "steps": [STEP, {**STEP, "tool": "github_submit_review", "status": "running", "duration_ms": None}]}, ALICE)
+    log = shadow_requests.dispatch("read_shadow_log", {}, ALICE)
+    assert [(e["requester"], e["profile"], e["status"]) for e in log["entries"]] == [
+        ("sam", None, "queued"), ("claude", "chatgpt", "running")]
+    assert log["entries"][1]["last_step"]["tool"] == "github_submit_review"
+    assert log["entries"][1]["started_at"] == STEP["started_at"] and log["gateway"]["profiles"] == ["chatgpt"]
+    assert all("lease_token" not in entry and "request" not in entry for entry in log["entries"])
+    entry = shadow_requests.dispatch("read_shadow_log", {"request_id": rid}, ALICE)["entry"]
+    assert entry["request"] == JOB["request"] and len(entry["steps"]) == 2 and "lease_token" not in entry
+    assert shadow_requests.dispatch("read_shadow_log", {}, BOB)["entries"] == []
+    with pytest.raises(shadow_requests.ShadowRequestError, match="not found"):
+        shadow_requests.dispatch("read_shadow_log", {"request_id": rid}, BOB)
 
 
 def test_invalid_text_gets_a_clear_error_without_losing_the_claim(shadow_db):
