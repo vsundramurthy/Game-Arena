@@ -167,16 +167,21 @@ class MaintainerCiTests(TestCase):
     def rules_only(self, number):
         return self.add_run(number, LOBBY, ("enforce-rules",), tuple(n for n in FULL if n != "enforce-rules"))
 
-    def test_many_rule_edits_still_reach_the_full_run_within_the_limit(self):
+    def test_rule_edits_never_hide_a_full_run_on_a_complete_page(self):
         # Feedback #462: PR #445 had five description edits after its green run.
-        for number in range(20, 20 + review.MAX_CI_RUNS - 1):
-            self.rules_only(number)
-        self.assertEqual(maintainer_ci.verify(BINDING, protected=False), 10)
-        self.assertEqual(self.requests.call_count, 5 + review.MAX_CI_RUNS - 1)
+        edits = 0
+        for target in (5, 20, review.MAX_LIST - 2):  # The last puts the full run at the end of the page.
+            while edits < target:
+                self.rules_only(20 + edits)
+                edits += 1
+            self.requests.reset_mock()
+            self.assertEqual(maintainer_ci.verify(BINDING, protected=False), 10)
+            self.assertEqual(self.requests.call_count, 5 + edits)
+        # One more fills the page, so older runs may be missing: refuse without reading any.
         self.requests.reset_mock()
-        self.rules_only(50)
+        self.rules_only(20 + edits)
         self.blocked()
-        self.assertEqual(self.requests.call_count, 1 + review.MAX_CI_RUNS)
+        self.assertEqual(self.requests.call_count, 1)
 
     def test_unsafe_runs_between_rule_edits_are_never_skipped(self):
         for number in range(20, 25):
