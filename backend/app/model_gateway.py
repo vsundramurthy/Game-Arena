@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from contextlib import aclosing, asynccontextmanager
 import json
 from hmac import compare_digest
+import os
 from pathlib import Path
 import secrets
 import time
@@ -77,9 +78,23 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
     async def lifespan(_app):
         sampling = asyncio.create_task(sample_while_active())
         task = asyncio.create_task(router.store.serve(lambda job: router.scheduled(job, prepare_chat)))
+        bridge = None
+        if os.getenv("GAME_ARENA_SHADOW_BRIDGE") == "1":
+            from app.gateway_shadow_worker import serve_shadow_bridge
+
+            async def prepare_shadow(model, prompt):
+                return await prepare_chat(chat_body(json.dumps({
+                    "model": model, "stream": True,
+                    "messages": [{"role": "user", "content": prompt}],
+                })))
+
+            bridge = asyncio.create_task(serve_shadow_bridge(router, prepare_shadow))
         try:
             yield
         finally:
+            if bridge is not None:
+                bridge.cancel()
+                await asyncio.gather(bridge, return_exceptions=True)
             sampling.cancel()
             await asyncio.gather(sampling, return_exceptions=True)
             await docker_health.close()

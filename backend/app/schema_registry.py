@@ -85,6 +85,9 @@ def initialize_feature_schemas() -> None:
     from app.distributed_review import init_distributed_review
 
     init_agent_management()
+    from app.shadow_requests import init_shadow_requests
+
+    init_shadow_requests()
     init_distributed_review()
     from app.bot_actions import init_bot_actions
 
