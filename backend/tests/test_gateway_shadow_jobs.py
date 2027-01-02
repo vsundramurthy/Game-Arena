@@ -154,6 +154,95 @@ def test_fix_job_cannot_edit_before_checking_out_the_claimed_pr(gateway):
     assert "check out the PR" in result["result"] and gateway.calls == []
 
 
+def test_fix_job_checks_out_edits_tests_pushes_and_marks_the_pr_ready(tmp_path, monkeypatch):
+    """Use the real guard and checkout hand-off. Only GitHub, Git, Docker and Arena are replaced."""
+    runtime = Router(tmp_path / "auth.json").agents
+    save(runtime, "chatgpt", AUTO)
+    pushed = "c" * 40
+    done = []
+
+    class Checkout:
+        root = tmp_path
+
+        def binding(self):
+            return {"number": 7, "branch": "feat/x"}
+
+        async def live_pr(self, number):
+            return await live_pr(self, number)
+
+        async def head(self, number):
+            return agent.claim["head_sha"] if agent.claim else pushed
+
+        async def pr_action(self, *args):
+            raise AssertionError("The Arena agent is replaced in this test.")
+
+        async def call(self, name, args):
+            done.append(name)
+            return {"git_push": pushed, "docker_test": "Exit 0\n1 passed"}.get(name, "ok")
+
+    class Agent:
+        identity = {"registered": True, "roles": ["build", "fix"]}
+        claim = None
+
+        def check_pre_work(self, feedback):
+            pass
+
+        async def check_claim(self, number):
+            assert self.claim["pr_number"] == number
+
+        async def after_push(self, number, head):
+            self.claim["head_sha"] = head
+
+        async def call(self, name, args):
+            done.append(name)
+            if name == "arena__claim_pr_job":
+                self.claim = {"pr_number": args["pr_number"], "head_sha": HEAD}
+            if name == "arena__mark_ready":
+                self.claim = None
+                return json.dumps({"review_requested": True})
+            return json.dumps({"ok": True})
+
+        async def close(self):
+            pass
+
+    agent = Agent()
+
+    async def setup(turn, ids):
+        turn.agent = agent
+        runtime.local.configure(dict(enabled=True, selected=["files_write", "docker_test"]))
+        for group, mutating, tool in Workspace.definitions():
+            turn.add(group, mutating, tool, turn.workspace_call)
+        for name in ("arena__claim_pr_job", "arena__mark_ready"):
+            turn.add(*_definition("arena", True, name, name, pr_number=int), agent.call)
+
+    async def checkout(workspace, number, head, verify):
+        assert (number, head) == (7, HEAD)
+        await verify()
+        done.append("git_checkout_pr")
+        return Checkout(), "Checked out PR #7"
+
+    async def live_pr(workspace, number):
+        return {"number": number, "draft": True, "head_sha": agent.claim["head_sha"]}
+
+    async def clean(workspace):
+        return {"dirty": False}
+
+    monkeypatch.setattr(AgentTurn, "setup", setup)
+    monkeypatch.setattr(Workspace, "live_pr", live_pr)
+    monkeypatch.setattr("app.agent_sandbox.turn.checkout_job", checkout)
+    monkeypatch.setattr("app.agent_sandbox.turn.workspace_status", clean)
+    plan = [("arena__claim_pr_job", {"pr_number": 7}), ("git_checkout_pr", {"number": 7}),
+            ("files_write", {"path": "a.py", "content": "x"}), ("docker_test", {"path": "backend/tests/test_a.py"}),
+            ("git_commit", {"message": "Fix", "paths": ["a.py"]}), ("git_push", {}),
+            ("arena__mark_ready", {"pr_number": 7})]
+    result, turn = run(runtime, job("fix"), model(*[[step] for step in plan], "Fixed the bug. 1 test passed."))
+    assert result["outcome"] == "completed", result
+    assert result["head_sha"] == pushed and "marked it ready" in result["result"]
+    assert done == [name for name, _ in plan]
+    assert [(s["tool"], s["status"]) for s in turn.timeline()] == [(name, "done") for name in done]
+    assert turn.job_number == 7
+
+
 def test_profiles_that_ask_or_are_not_registered_or_switched_off_are_not_offered(gateway):
     save(gateway, "asks", {**AUTO, "github": "ask"})
     save(gateway, "reads", {"arena": "read"})
