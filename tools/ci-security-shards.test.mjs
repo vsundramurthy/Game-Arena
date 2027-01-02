@@ -26,7 +26,7 @@ const fileList = matrix => matrix.include.flatMap(shard => shard.paths.split(' '
 test('full pytest plan includes every default backend test file exactly once and is deterministic', () => {
   const a = plan('all');
   assert.equal(a.required, 'true');
-  assert.deepEqual(a.matrix.include.map(job => job.shard), [1, 2, 3]);
+  assert.deepEqual(a.matrix.include.map(job => job.shard), [1, 2, 3, 4]);
   for (const job of a.matrix.include) assert.ok(job.paths.trim());
   const files = fileList(a.matrix);
   assert.equal(new Set(files).size, files.length);
@@ -78,12 +78,15 @@ test('combination requires every expected exact-run report and preserves all tes
     assert.match(merged, /<failure/);
     emit(4, '<testsuite><testcase name="unexpected"/></testsuite>');
     assert.notEqual(run(1, 2, 3).status, 0, 'unexpected fourth report must fail');
-    assert.notEqual(run(1, 2, 3, 4).status, 0, 'more than three shards must fail');
+    assert.equal(run(1, 2, 3, 4).status, 0);
+    emit(5, '<testsuite><testcase name="extra"/></testsuite>');
+    assert.notEqual(run(1, 2, 3, 4, 5).status, 0, 'more than four shards must fail');
+    rmSync(join(dir, 'candidate-shard-5'), { recursive: true });
     rmSync(join(dir, 'candidate-shard-3'), { recursive: true });
     assert.notEqual(run(1, 2, 4).status, 0, 'invalid shard identifier must fail even with matching reports');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('security aggregate is fail closed and parallel stage allows three backend jobs', () => {
+test('security aggregate is fail closed and parallel stage allows four backend jobs', () => {
   assert.deepEqual(jobs.security.needs, ['security-prepare','security-backend','security-node']);
   const gate = jobs.security.steps.find(s => s.name === 'Require all selected security jobs');
   const expression = gate.if.replace(/needs\.([\w-]+)/g, (_, n) => `needs[${JSON.stringify(n)}]`);
@@ -99,7 +102,7 @@ test('security aggregate is fail closed and parallel stage allows three backend 
   }
   assert.equal(mustFail('success','success','success','false'), true);
   assert.equal(mustFail('success','skipped','success',''), true);
-  assert.equal(jobs['security-backend'].strategy['max-parallel'], 3);
+  assert.equal(jobs['security-backend'].strategy['max-parallel'], 4);
   assert.equal(jobs['security-backend'].strategy['fail-fast'], false);
   assert.ok(jobs['security-backend'].services.postgres);
   for (const name of ['security-node','security-backend']) {

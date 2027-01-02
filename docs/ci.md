@@ -36,7 +36,7 @@ which the script already installs.
 
 Feedback #399 retains the required check name `security` as a fail-closed
 aggregate. `security-prepare` selects tests, runs the database guard, and
-publishes the exact-run web artifact once. `security-backend` uses at most three
+publishes the exact-run web artifact once. `security-backend` uses at most four
 independent runners, each with its own disposable PostgreSQL service and its
 own xdist workers. The planner partitions selected test files without overlap,
 using measured per-file testcase duration estimates. An unknown selection
@@ -236,18 +236,18 @@ Worst-case concurrent jobs for one run:
 
 | Workflow | Jobs that can run together | Pull request | `main` / manual |
 | --- | --- | --- | --- |
-| Lobby startup | `plan`, `enforce-rules` (pull requests only), `security-prepare`, `game-performance` and `watchdog`. `ci-admission` replaces `plan`; after prepare, admission, game-performance and watchdog finish, at most three backend shards and one Node job run, then `security` aggregates. On `main`, `production-alias` replaces `ci-admission`. | 5 | 5 |
-| **Total** | | **5** | **5** |
+| Lobby startup | `plan`, `enforce-rules` (pull requests only), `security-prepare`, `game-performance` and `watchdog`. `ci-admission` replaces `plan`; after prepare, admission, game-performance and watchdog finish, at most four backend shards and one Node job run, then `security` aggregates. On `main`, `production-alias` replaces `ci-admission`. | 6 | 6 |
+| **Total** | | **6** | **6** |
 
 During the initial phase, `plan`, `enforce-rules`, `security-prepare`,
 `game-performance` and `watchdog` start together. The shard phase waits for
-prepare, `ci-admission`, game-performance and watchdog to finish. Three backend jobs
+prepare, `ci-admission`, game-performance and watchdog to finish. Four backend jobs
 and one Node job can then coexist with at most one enforce-rules or production
 alias job. `ci-admission` starts after
-`plan` finishes, even if `plan` failed, which keeps the run at no more than 5 jobs. On
+`plan` finishes, even if `plan` failed, which keeps the run at no more than 6 jobs. On
 `ci-admission` is always green and calls no API. A failure watcher starts only after the job it watches fails.
 
-With up to 5 pull request runs going, the planned load is 5 × 5 = 25
+With up to 5 pull request runs going, the planned load is 5 × 6 = 30
 jobs. At most 20 of them run at once on the account, and the remaining jobs wait
 in GitHub's queue. `main` runs, the mandatory checks that run on every pull
 request push and the separate Browser tests also share these
