@@ -62,10 +62,10 @@ test("an empty pause list makes one attempt, for guests starting offline", async
   assert.equal(calls, 1);
 });
 
-test("the last confirmed answer decides, then the saved name and guest choice", () => {
+test("the last confirmed answer decides, then any sign of an earlier visit", () => {
   assert.equal(mayHaveAccount("account", { name: "Ada", guestChosen: true }), true, "a guest who later signed in");
   assert.equal(mayHaveAccount("guest", { name: "Ada", guestChosen: false }), false);
   assert.equal(mayHaveAccount("", { name: "Ada", guestChosen: false }), true);
-  assert.equal(mayHaveAccount("", { name: "Ada", guestChosen: true }), false);
+  assert.equal(mayHaveAccount("", { name: "Ada", guestChosen: true }), true, "signing in kept an older guest choice");
   assert.equal(mayHaveAccount("", { name: "", guestChosen: false }), false);
 });

@@ -523,6 +523,8 @@ function Arena({ signOut }: { signOut: () => void }) {
   const restoringRef = useRef(false);
   const [sessionUnavailable, setSessionUnavailable] = useState(false);
   const [sessionRetrying, setSessionRetrying] = useState(false);
+  // True when this device never recorded an account or a guest, so the player must say which.
+  const [sessionOwnerUnknown, setSessionOwnerUnknown] = useState(false);
   useEffect(() => { if (authReady) markStartup("auth-settled"); }, [authReady]);
   const [sessionToken, setSessionToken] = useState("");
   const [profile, setProfile] = useState<PlayerProfile | null>(null);
@@ -955,7 +957,9 @@ function Arena({ signOut }: { signOut: () => void }) {
         const session = await restoreStartupSession(
           signal => loadProfile(base, token, signal), owner === "guest" ? { pausesMs: [] } : {});
         if (session.status === "unavailable" && mayHaveAccount(owner, { name: startupName, guestChosen })) {
-          // Never swap a possible account for a guest. Stay here until the server answers.
+          // Never swap a possible account for a guest. Stay here until the server answers,
+          // or the player of a device with no recorded answer chooses guest play.
+          setSessionOwnerUnknown(!owner);
           setSessionUnavailable(true);
           return;
         }
@@ -984,6 +988,15 @@ function Arena({ signOut }: { signOut: () => void }) {
       restoringRef.current = false;
       setSessionRetrying(false);
     }
+  }
+
+  function playAsGuestWhileUnavailable() {
+    if (restoringRef.current) return;
+    // The recorded answer stays empty, so a possible account is checked again next time.
+    setSessionUnavailable(false);
+    continueAsGuest(startupSessionRef.current?.name ?? "");
+    setPrefsReady(true);
+    setAuthReady(true);
   }
 
   useEffect(() => {
@@ -2765,7 +2778,9 @@ function Arena({ signOut }: { signOut: () => void }) {
           <View nativeID="arena-session-unavailable" style={[styles.card, styles.feedbackCard]}>
             <Text style={styles.cardTitle}>Can&apos;t reach your account</Text>
             <Text style={styles.copy} accessibilityRole="alert">
-              You have not been signed out. Check your connection, then try again.
+              {sessionOwnerUnknown
+                ? "If you signed in before, you have not been signed out. Check your connection and try again, or play as a guest."
+                : "You have not been signed out. Check your connection, then try again."}
             </Text>
             <Pressable
               nativeID="arena-session-retry"
@@ -2777,6 +2792,18 @@ function Arena({ signOut }: { signOut: () => void }) {
             >
               <Text style={styles.primaryLabel}>{sessionRetrying ? "Trying again…" : "Retry"}</Text>
             </Pressable>
+            {sessionOwnerUnknown ? (
+              <Pressable
+                nativeID="arena-session-guest"
+                accessibilityRole="button"
+                accessibilityState={{ disabled: sessionRetrying }}
+                disabled={sessionRetrying}
+                style={[styles.guestContinue, { minHeight: 44, justifyContent: "center" }, sessionRetrying && { opacity: 0.55 }]}
+                onPress={playAsGuestWhileUnavailable}
+              >
+                <Text style={styles.link}>Play as guest</Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
       </Modal>

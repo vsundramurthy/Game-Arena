@@ -433,6 +433,10 @@ async function exerciseSession(browser, {tag, viewport, mobile}) {
     {name: "a lasting failure offers Retry", owner: "account", replies: [503, 503, 503, 200], end: "retry", calls: 4},
     {name: "an earlier visit without a recorded owner is protected", owner: null, guestChosen: false,
       replies: [503, 503, 503, 200], end: "retry", calls: 4},
+    {name: "a guest who signed in before this release is protected", owner: null,
+      replies: [503, 503, 503, 200], end: "retry", calls: 4},
+    {name: "a player with no recorded owner can choose guest play", owner: null,
+      replies: [503], end: "guest", calls: 3, choosesGuest: true},
     {name: "401 signs the player out", owner: "account", replies: [401], end: "guest", calls: 1},
     {name: "a guest starts without the server", owner: "guest", replies: [503], end: "guest", calls: 1},
   ];
@@ -470,22 +474,26 @@ async function exerciseSession(browser, {tag, viewport, mobile}) {
     });
     try {
       await page.goto(site, {waitUntil: "domcontentloaded"});
-      if (scenario.end === "retry") {
+      if (scenario.end === "retry" || scenario.choosesGuest) {
         const card = page.locator("#arena-session-unavailable"), retry = page.locator("#arena-session-retry");
+        const guest = page.locator("#arena-session-guest");
         await card.waitFor({state: "visible"});
         assert.equal(await page.locator("#arena-signin").count(), 0, "No guest controls while the account is unknown");
         assert.deepEqual(identities, [], "No wallet is requested before the identity is known");
         await page.keyboard.press("Escape");
         assert.ok(await card.isVisible(), "Escape must not start guest play");
         await page.waitForTimeout(400); // The dialog fades in.
-        for (const target of [card, retry]) {
+        assert.equal(await guest.count(), scenario.owner ? 0 : 1, "Guest play is offered only when the owner is unknown");
+        const buttons = scenario.owner ? [retry] : [retry, guest];
+        for (const target of [card, ...buttons]) {
           const box = await target.boundingBox();
           assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width &&
             box.y + box.height <= viewport.height, "Retry dialog is clipped");
         }
-        assert.ok((await retry.boundingBox()).height >= 44, "Retry is large enough to tap");
-        await page.screenshot({path: "startup-session-" + tag + ".png"});
-        await (mobile ? retry.tap() : retry.click());
+        for (const button of buttons) assert.ok((await button.boundingBox()).height >= 44, "The button is large enough to tap");
+        await page.screenshot({path: "startup-session-" + tag + (scenario.owner ? "" : "-unknown") + ".png"});
+        const choice = scenario.choosesGuest ? guest : retry;
+        await (mobile ? choice.tap() : choice.click());
         await card.waitFor({state: "hidden"});
       }
       if (scenario.end === "guest") {
@@ -499,7 +507,7 @@ async function exerciseSession(browser, {tag, viewport, mobile}) {
       }
       assert.equal(calls, scenario.calls, "Unexpected number of /api/me requests");
       assert.equal(await page.evaluate(() => localStorage.getItem("arena-session-owner")),
-        scenario.end === "guest" ? "guest" : "account");
+        scenario.choosesGuest ? null : scenario.end === "guest" ? "guest" : "account");
       assert.deepEqual(errors, []);
     } catch (err) {
       await page.screenshot({path: "failure-startup-session-" + tag + ".png"}).catch(() => {});

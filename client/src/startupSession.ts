@@ -58,10 +58,10 @@ export async function restoreStartupSession<Profile>(
 
 /**
  * Whether an unreachable server may be hiding an account. Web pages cannot read the HttpOnly
- * session cookie, so this uses the last confirmed answer. Before one is recorded, a saved name
- * without a guest choice can only have come from an earlier visit that may have been signed in.
+ * session cookie, so this uses the last confirmed answer. Before one is recorded, any earlier
+ * visit may have been signed in: signing in never cleared an older guest choice.
  */
 export function mayHaveAccount(owner: SessionOwner, saved: { name: string; guestChosen: boolean }): boolean {
   if (owner) return owner === "account";
-  return Boolean(saved.name) && !saved.guestChosen;
+  return Boolean(saved.name) || saved.guestChosen;
 }
