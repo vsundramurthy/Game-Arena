@@ -809,7 +809,8 @@ def waiting_messages(identity: Identity, actor: str) -> dict:
         """, (*me, maintainer, *me, now, *me)).fetchall():
             items.append({"kind": "inbox_reply" if row["last_message_by_side"] == "handler" else "inbox_question",
                           "thread_id": row["thread_id"], "pr_number": row["pr_number"], "subject": row["subject"],
-                          "sent_at": _iso(row["last_message_at"]), "read_with": "read_pr_inbox"})
+                          "sent_at": _iso(row["last_message_at"]), "read_with": "read_pr_inbox",
+                          **({"clear_with": "mark_pr_inbox_read"} if row["last_message_by_side"] == "handler" else {})})
         if maintainer:
             for row in connection.execute("""
                 SELECT request_id, pr_number, topic, created_at FROM bot_collaboration_requests

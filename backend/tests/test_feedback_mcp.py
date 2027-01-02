@@ -30,7 +30,7 @@ EXPECTED_WRITER_TOOLS = EXPECTED_AGENT_WORK_TOOLS | {
     "complete_pr_job", "begin_pr_action", "finish_pr_action", "retry_pr_action",
     "ask_maintainer", "get_request_status", "list_my_requests",
     "list_pr_inbox_query_types", "open_pr_inbox_query", "reply_pr_inbox_thread", "ping_pr_inbox_thread",
-    "read_pr_inbox", "resolve_pr_inbox_thread", "list_my_pr_inboxes",
+    "read_pr_inbox", "mark_pr_inbox_read", "resolve_pr_inbox_thread", "list_my_pr_inboxes",
     "get_review_knowledge",
     "ci_queue_state", "ci_queue_heartbeat", "list_ci_queue_work_orders",
     # Bot action catalog (Feedback #299). Admin-only tools appear only for active Owners.

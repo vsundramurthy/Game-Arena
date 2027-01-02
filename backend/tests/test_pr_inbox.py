@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 
 import pytest
 
@@ -360,6 +361,7 @@ def test_expired_lease_reclaim_and_mcp_registration(inbox_db):
         "reply_pr_inbox_thread",
         "ping_pr_inbox_thread",
         "read_pr_inbox",
+        "mark_pr_inbox_read",
         "claim_pr_inbox_thread",
         "resolve_pr_inbox_thread",
         "list_handler_pr_inbox_threads",
@@ -751,10 +753,61 @@ def test_waiting_question_and_reply_clear_for_the_right_actor_only(inbox_db):
     assert waiting_messages(vs, "claude")["total"] == 0
     assert [m["kind"] for m in waiting_messages(vs, "chatgpt")["messages"]] == ["inbox_reply"]
 
-    # Reading without an actor, or as another actor, must not hide the reply.
-    for reader in ({}, {"actor": "claude"}):
-        pr_inbox.dispatch("read_pr_inbox", {"pr_number": PR_OWNER_PR, **reader}, vs)
+    # Reading never clears a reply.
+    thread = pr_inbox.dispatch("read_pr_inbox", {"pr_number": PR_OWNER_PR}, vs)["threads"][0]
+    question, reply = (message["message_id"] for message in thread["messages"])
+    assert waiting_messages(vs, "chatgpt")["total"] == 1
+
+    mark = {"pr_number": PR_OWNER_PR, "thread_id": tid, "message_id": reply, "actor": "chatgpt"}
+    for identity, changes in ((vs, {"actor": "claude"}), (_id("contrib-alice", "55002"), {}),
+                              (vs, {"message_id": question}), (vs, {"message_id": reply + 99}),
+                              (vs, {"pr_number": OTHER_PR})):
+        with pytest.raises(pr_inbox.PrInboxError, match="No reply with this message ID"):
+            pr_inbox.dispatch("mark_pr_inbox_read", {**mark, **changes}, identity)
         assert waiting_messages(vs, "chatgpt")["total"] == 1
-    pr_inbox.dispatch("read_pr_inbox", {"pr_number": PR_OWNER_PR, "actor": "chatgpt"}, vs)
-    assert waiting_messages(vs, "chatgpt")["total"] == 0
+
+    # A reply that lands after the one that was read stays waiting.
+    pr_inbox.dispatch("reply_pr_inbox_thread", {
+        "pr_number": PR_OWNER_PR, "thread_id": tid, "actor": "claude", "message": "Approved.", "idempotency_key": "r2",
+    }, vs)
+    assert pr_inbox.dispatch("mark_pr_inbox_read", mark, vs)["has_newer_reply"] is True
+    assert waiting_messages(vs, "chatgpt")["total"] == 1
+    latest = pr_inbox.dispatch("read_pr_inbox", {"pr_number": PR_OWNER_PR}, vs)["threads"][0]["messages"][-1]
+    for message_id in (latest["message_id"], reply):  # an older mark never moves the cursor back
+        pr_inbox.dispatch("mark_pr_inbox_read", {**mark, "message_id": message_id}, vs)
+        assert waiting_messages(vs, "chatgpt")["total"] == 0
     assert pr_inbox.dispatch("list_my_pr_inboxes", {}, vs)["inboxes_with_new_replies"] == 0
+
+
+def test_read_only_access_cannot_mark_a_reply_read(inbox_db):
+    """A feedback:read caller must not change stored state through any inbox tool."""
+    vs = _id("vsundramurthy", "55001")
+    tid = _ask_pr(vs, "scope-1")["thread_id"]
+    pr_inbox.dispatch("reply_pr_inbox_thread", {
+        "pr_number": PR_OWNER_PR, "thread_id": tid, "actor": "claude", "message": "Yes.", "idempotency_key": "s1",
+    }, vs)
+    tools = feedback_mcp.TOOLS_BY_NAME
+    assert "actor" not in tools["read_pr_inbox"]["inputSchema"]["properties"]
+    assert tools["read_pr_inbox"]["annotations"]["readOnlyHint"] is True
+    assert tools["mark_pr_inbox_read"]["annotations"]["readOnlyHint"] is False
+
+    def cursor():
+        with get_connection() as conn:
+            return conn.execute("SELECT requester_last_read_at AS at FROM pr_inbox_threads WHERE thread_id = %s",
+                                (tid,)).fetchone()["at"]
+
+    reader = type(vs)(vs.login, vs.user_id, frozenset((READ,)))
+
+    def call(name, arguments):
+        response = feedback_mcp._dispatch({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
+        }, {}, reader, "https://arena.example")
+        return json.loads(response.body)["result"]
+
+    read = call("read_pr_inbox", {"pr_number": PR_OWNER_PR})
+    assert read["isError"] is False
+    assert call("read_pr_inbox", {"pr_number": PR_OWNER_PR, "actor": "chatgpt"})["isError"] is True
+    message_id = read["structuredContent"]["threads"][0]["messages"][-1]["message_id"]
+    assert call("mark_pr_inbox_read", {"pr_number": PR_OWNER_PR, "thread_id": tid, "message_id": message_id,
+                                       "actor": "chatgpt"})["isError"] is True
+    assert cursor() is None

@@ -45,7 +45,8 @@ Any active maintainer can publish an accepted query type directly in Postgres vi
 | `open_pr_inbox_query` | PR owner or active maintainer (write) | Open a query thread in a PR's inbox (`pr_number` required, idempotent). |
 | `reply_pr_inbox_thread` | PR owner or active maintainer (write) | Post a back-and-forth reply inside a PR inbox thread (respects active claim fencing). |
 | `ping_pr_inbox_thread` | Authenticated sender of the latest unanswered message (write) | Nudge the opposite side without adding a message; enforced 10-minute cooldown. |
-| `read_pr_inbox` | PR owner or active maintainer (read) | Read all threads, replies, and legacy inquiries inside one PR's inbox (`pr_number` required). Pass `actor` to mark replies to your own threads as read. |
+| `read_pr_inbox` | PR owner or active maintainer (read) | Read all threads, replies, and legacy inquiries inside one PR's inbox (`pr_number` required). Changes nothing. |
+| `mark_pr_inbox_read` | The account and actor that opened the thread (write) | Clear replies up to one `message_id` from your waiting messages. Later replies stay unread. |
 | `claim_pr_inbox_thread` | Active maintainer (write) | Atomically claim an open or lease-expired thread for 10 minutes with a fencing generation. |
 | `resolve_pr_inbox_thread` | PR owner or active maintainer (write) | Mark a thread resolved (optionally appending a resolution note; respects claim fencing). |
 | `list_handler_pr_inbox_threads` | Active maintainer (read) | List threads routed to a handler role (`ci_agent`, `code_review_agent`, `overseer`, or `all`). |
@@ -78,8 +79,9 @@ The replies to `register_agent`, `agent_heartbeat`, `renew_agent_claim`,
 item names the tool that reads it. An agent therefore sees new messages between steps
 and when it finishes a task, without a separate check.
 
-Pass `actor` to `read_pr_inbox` to mark the replies to that actor's own threads as
-read. Without it nothing is marked, because several agents can share one login.
+Reading an inbox changes nothing. After reading a reply, call `mark_pr_inbox_read` with
+your actor and the reply's `message_id` to clear it. Only the actor that asked can do
+this, because several agents can share one login. A reply that arrives later stays waiting.
 
 ## Nudges for unanswered messages
 
