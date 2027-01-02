@@ -41,6 +41,16 @@ export function isReviewApp(review) {
   return REVIEW_APP_SET.has(loginOf(review));
 }
 
+/**
+ * The head an App review says it reviewed, from the line app-review.yml writes
+ * first. GitHub can move a review's commit_id to a newer head, for example
+ * after main is merged into the branch, so commit_id alone does not prove which
+ * commit was reviewed (feedback #518). Findings below that line never count.
+ */
+export function reviewedHead(review) {
+  return sha(/^[^\n]*\bHead: ([0-9a-f]{40})\b/i.exec(review?.body ?? "")?.[1]);
+}
+
 /** A bot account is never a human maintainer. */
 export function isBotReview(review) {
   const type = String(review?.user?.type ?? "").trim().toLowerCase();
@@ -89,6 +99,7 @@ export function verdictOfReview(review, headSha, prAuthor = "") {
   const state = String(review?.state ?? "").toUpperCase();
   if (state === "APPROVED" || state === "CHANGES_REQUESTED") {
     if (sha(review?.commit_id) !== head) return null;
+    if (state === "APPROVED" && isMergeApp(review) && reviewedHead(review) !== head) return null;
     return state === "APPROVED" ? "approved" : "changes";
   }
   return null;
