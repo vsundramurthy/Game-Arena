@@ -3,13 +3,16 @@ import asyncio
 from contextlib import aclosing
 import json
 import logging
+import secrets
 import time
 
 import httpx
 from fastapi import HTTPException
 
+from app.gateway_auth import GatewayAuthError
+from app.gateway_inference import GatewayInferenceError
 from app.gateway_tools import _ARENA
-from app.shadow_skills import ACTOR, MODEL, SKILLS
+from app.shadow_skills import ACTOR, MAX_CONCURRENT, MODEL, SKILLS
 
 log = logging.getLogger(__name__)
 MAX_DIFF = 24000
@@ -105,7 +108,7 @@ async def complete(session, workspace, job, prepare):
             head, result = await propose(workspace, job, prepare)
     except ShadowUnavailable as exc:
         await rpc(session, "finish_shadow", **proof, outcome="blocked", result=str(exc))
-    except (TimeoutError, HTTPException, ValueError, KeyError, TypeError):
+    except (TimeoutError, HTTPException, GatewayAuthError, GatewayInferenceError, ValueError, KeyError, TypeError):
         await rpc(session, "finish_shadow", **proof, outcome="blocked",
                   result="The gateway could not complete this review. Check PR access and Luna availability.")
     else:
@@ -114,7 +117,8 @@ async def complete(session, workspace, job, prepare):
 
 async def serve_shadow_bridge(router, prepare):
     retry = 2
-    required = {"claim_shadow", "finish_shadow"}
+    worker_id = secrets.token_hex(16)
+    required = {"claim_shadow", "finish_shadow", "heartbeat_shadow_gateway"}
     while True:
         try:
             row, session, tools = await router.tools.session("arena")
@@ -127,16 +131,44 @@ async def serve_shadow_bridge(router, prepare):
             result = await rpc(session, "who_am_i")
             if not identity.get("login") or result.get("github_user", "").casefold() != identity["login"].casefold():
                 raise ShadowUnavailable("The gateway workspace and MCP must use the same GitHub account.")
-            while router.tools.rows.get("arena") is row and row["expires"] > time.time() + 60:
-                ready = await wait_for_request(session)
-                retry = 2
-                if ready and router.tools.rows.get("arena") is row:
-                    job = (await rpc(session, "claim_shadow")).get("job")
-                    if job:
-                        await complete(session, workspace, job, prepare)
-                    else:
-                        await asyncio.sleep(1)
-        except (HTTPException, httpx.HTTPError, ValueError, KeyError, TypeError):
+            probe = await prepare(MODEL, "Check Luna availability.")
+            await probe.aclose()
+            await serve_session(router, row, session, workspace, prepare, worker_id)
+            retry = 2
+        except (HTTPException, httpx.HTTPError, GatewayAuthError, GatewayInferenceError, ValueError, KeyError, TypeError):
             log.info("Private shadow bridge unavailable. Reconnecting in %s seconds.", retry)
             await asyncio.sleep(retry)
             retry = min(retry * 2, 60)
+
+
+async def serve_session(router, row, session, workspace, prepare, worker_id):
+    jobs = set()
+    try:
+        while router.tools.rows.get("arena") is row and row["expires"] > time.time() + 60:
+            for task in tuple(jobs):
+                if task.done():
+                    jobs.remove(task)
+                    task.result()
+            await rpc(session, "heartbeat_shadow_gateway", worker_id=worker_id, online=True)
+            if len(jobs) >= MAX_CONCURRENT:
+                await asyncio.wait(jobs, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+                continue
+            if not await wait_for_request(session):
+                await asyncio.sleep(1)
+                continue
+            if router.tools.rows.get("arena") is not row:
+                continue
+            while len(jobs) < MAX_CONCURRENT and router.tools.rows.get("arena") is row:
+                job = (await rpc(session, "claim_shadow")).get("job")
+                if not job:
+                    break
+                jobs.add(asyncio.create_task(complete(session, workspace, job, prepare)))
+    finally:
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        try:
+            async with asyncio.timeout(4):
+                await rpc(session, "heartbeat_shadow_gateway", worker_id=worker_id, online=False)
+        except (HTTPException, ValueError, TimeoutError):
+            pass  # A disconnected worker goes offline when its heartbeat expires.

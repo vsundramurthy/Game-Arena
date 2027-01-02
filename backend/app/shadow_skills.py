@@ -2,6 +2,7 @@
 
 ACTOR = "chatgpt"
 MODEL = "gpt-5.6-luna"
+MAX_CONCURRENT = 4
 SKILLS = {
     "code-review": (
         "Review the supplied diff for correctness and missing test coverage. "

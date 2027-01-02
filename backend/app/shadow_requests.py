@@ -5,7 +5,7 @@ import secrets
 from app import agent_management, agent_work
 from app.db import get_connection
 from app.mcp_oauth import WRITE
-from app.shadow_skills import ACTOR, MODEL, SKILLS
+from app.shadow_skills import ACTOR, MAX_CONCURRENT, MODEL, SKILLS
 
 CHANNEL = "arena_shadow_requests"
 READY = """finished_at IS NULL AND created_at > now() - interval '30 minutes'
@@ -53,6 +53,14 @@ def init_shadow_requests():
             CREATE INDEX IF NOT EXISTS shadow_requests_account_created
             ON shadow_requests (account_id, created_at)
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS shadow_gateways (
+                account_id TEXT NOT NULL,
+                worker_id TEXT NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (account_id, worker_id)
+            )
+        """)
 
 
 def _identity(conn, identity, actor, environment):
@@ -76,10 +84,39 @@ def pending(identity):
         _identity(conn, identity, ACTOR, "local")
         return conn.execute(f"""
             SELECT 1 FROM shadow_requests WHERE account_id = %s AND {READY}
-            AND NOT EXISTS (SELECT 1 FROM shadow_requests AS active
+            AND (SELECT count(*) FROM shadow_requests AS active
                 WHERE active.account_id = %s AND active.finished_at IS NULL
-                AND active.lease_expires_at > now()) LIMIT 1
-        """, (identity.user_id, identity.user_id)).fetchone() is not None
+                AND active.lease_expires_at > now()) < %s LIMIT 1
+        """, (identity.user_id, identity.user_id, MAX_CONCURRENT)).fetchone() is not None
+
+
+def _heartbeat(conn, identity, args):
+    _identity(conn, identity, ACTOR, "local")
+    worker_id = args["worker_id"]
+    require(re.fullmatch(r"[0-9a-f]{32}", worker_id), "Invalid gateway worker ID.")
+    conn.execute("DELETE FROM shadow_gateways WHERE account_id = %s AND expires_at <= now()", (identity.user_id,))
+    if not args["online"]:
+        conn.execute("DELETE FROM shadow_gateways WHERE account_id = %s AND worker_id = %s",
+                     (identity.user_id, worker_id))
+    else:
+        conn.execute("""
+            INSERT INTO shadow_gateways (account_id, worker_id, expires_at)
+            VALUES (%s,%s,now() + interval '50 seconds')
+            ON CONFLICT (account_id, worker_id) DO UPDATE SET expires_at = EXCLUDED.expires_at
+        """, (identity.user_id, worker_id))
+    return {"online": args["online"]}
+
+
+def _status(conn, identity, args):
+    _identity(conn, identity, args["actor"], args["environment"])
+    row = conn.execute("""
+        SELECT EXISTS (SELECT 1 FROM shadow_gateways WHERE account_id = %s AND expires_at > now()) AS online,
+               (SELECT count(*) FROM shadow_requests WHERE account_id = %s
+                AND finished_at IS NULL AND lease_expires_at > now()) AS active
+    """, (identity.user_id, identity.user_id)).fetchone()
+    slots = max(0, MAX_CONCURRENT - row["active"]) if row["online"] else 0
+    return {"online": row["online"], "accepting_jobs": slots > 0, "active_jobs": row["active"],
+            "capacity": MAX_CONCURRENT, "available_slots": slots}
 
 
 def _create(conn, identity, args):
@@ -134,12 +171,13 @@ def _claim(conn, identity):
             attempts = attempts + 1
         WHERE request_id = (
             SELECT request_id FROM shadow_requests WHERE account_id = %s AND {READY}
-            AND NOT EXISTS (SELECT 1 FROM shadow_requests AS active
+            AND (SELECT count(*) FROM shadow_requests AS active
                 WHERE active.account_id = %s AND active.finished_at IS NULL
-                AND active.lease_expires_at > now())
+                AND active.lease_expires_at > now()) < %s
             ORDER BY request_id LIMIT 1 FOR UPDATE SKIP LOCKED
         ) RETURNING request_id, requester, pr_number, skill, request, session_id, lease_token
-    """, (secrets.token_hex(16), secrets.token_hex(24), identity.user_id, identity.user_id)).fetchone()}
+    """, (secrets.token_hex(16), secrets.token_hex(24),
+          identity.user_id, identity.user_id, MAX_CONCURRENT)).fetchone()}
 
 
 def _finish(conn, identity, args):
@@ -170,6 +208,10 @@ def dispatch(name, args, identity):
             return _claim(conn, identity)
         if name == "finish_shadow":
             return _finish(conn, identity, args)
+        if name == "ping_shadow_gateway":
+            return _status(conn, identity, args)
+        if name == "heartbeat_shadow_gateway":
+            return _heartbeat(conn, identity, args)
     raise ShadowRequestError("Unknown shadow operation.")
 
 
@@ -186,6 +228,10 @@ TOOLS = {
         "request_key": string(100),
     }),
     "get_shadow_result": ("Read your private shadow result", {**_CALLER, "request_id": _ID}),
+    "ping_shadow_gateway": ("Check whether your Luna gateway is online and accepting shadow jobs", _CALLER),
+    "heartbeat_shadow_gateway": ("Report a live gateway worker to your private shadow queue", {
+        "worker_id": string(32), "online": {"type": "boolean"},
+    }),
     "claim_shadow": ("Claim a queued private shadow request for your account", {}),
     "finish_shadow": ("Return private findings without a GitHub post", {
         "request_id": _ID, "lease_token": string(48), "head_sha": string(40),
