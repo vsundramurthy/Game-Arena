@@ -21,6 +21,7 @@ from app.gateway_auth import GatewayAuth, GatewayAuthError
 from app.gateway_inference import ChatRequest, GatewayInferenceError, _sse, list_models, stream_chat
 from app.gateway_store import values
 from app.gateway_router import Router, with_tools
+from app.gateway_shadow_portal import install_shadow_portal
 
 ASSETS = Path(__file__).with_name("gateway_web")
 PORT = 8765
@@ -436,6 +437,7 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
         except SocketProtocolError as error:
             await socket.close(code=error.code)
 
+    install_shadow_portal(app, router, browser_request)
     router.install(app, origin, browser_request, read_body, model_list)
     return app
 

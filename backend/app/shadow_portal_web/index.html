@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shadow Requests · Game Arena Agent Portal</title>
+  <link rel="stylesheet" href="/shadow-requests/assets/shadow-requests.css">
+  <script defer src="/shadow-requests/assets/shadow-requests.js"></script>
+</head>
+<body>
+  <header><div class="bar"><a href="/">← Agent Portal</a></div></header>
+  <main>
+    <h1>Shadow Requests</h1>
+    <section class="health" aria-label="Gateway health">
+      <div><span>Shadow bridge</span><strong id="online">—</strong></div>
+      <div><span>Accepting jobs</span><strong id="accepting">—</strong></div>
+      <div><span>Running across gateway</span><strong id="active">—</strong></div>
+      <div><span>Free slots</span><strong id="slots">—</strong></div>
+    </section>
+    <div class="controls">
+      <label>Requesting agent<select id="actor" disabled></select></label>
+      <label>Status<select id="filter">
+        <option value="">All statuses</option>
+        <option value="queued">Queued</option><option value="running">Running</option>
+        <option value="completed">Completed</option><option value="blocked">Blocked</option>
+        <option value="expired">Expired</option>
+      </select></label>
+      <button id="refresh" type="button" disabled>Refresh</button>
+      <small id="count" aria-live="polite"></small>
+    </div>
+    <p id="status" role="status">Loading shadow requests…</p>
+    <section id="queue" aria-label="Private shadow requests" hidden>
+      <div class="columns heading" aria-hidden="true">
+        <span>Request</span><span>Status</span><span>Shadow agent</span><span>Created</span><span></span>
+      </div>
+      <div id="rows"></div>
+    </section>
+  </main>
+  <template id="request">
+    <article>
+      <div class="columns">
+        <div><a class="pr" target="_blank" rel="noopener noreferrer"></a><small class="request-id"></small></div>
+        <span class="badge"></span>
+        <div class="shadow"><span class="worker"></span><small class="model"></small></div>
+        <small class="created"></small>
+        <button class="details" type="button" aria-expanded="false">Details</button>
+      </div>
+      <section class="result" hidden>
+        <strong>Private result</strong><small class="head"></small><p class="result-text"></p>
+      </section>
+    </article>
+  </template>
+</body>
+</html>
