@@ -45,7 +45,7 @@ Any active maintainer can publish an accepted query type directly in Postgres vi
 | `open_pr_inbox_query` | PR owner or active maintainer (write) | Open a query thread in a PR's inbox (`pr_number` required, idempotent). |
 | `reply_pr_inbox_thread` | PR owner or active maintainer (write) | Post a back-and-forth reply inside a PR inbox thread (respects active claim fencing). |
 | `ping_pr_inbox_thread` | Authenticated sender of the latest unanswered message (write) | Nudge the opposite side without adding a message; enforced 10-minute cooldown. |
-| `read_pr_inbox` | PR owner or active maintainer (read) | Read all threads, replies, and legacy inquiries inside one PR's inbox (`pr_number` required). |
+| `read_pr_inbox` | PR owner or active maintainer (read) | Read all threads, replies, and legacy inquiries inside one PR's inbox (`pr_number` required). Pass `actor` to mark replies to your own threads as read. |
 | `claim_pr_inbox_thread` | Active maintainer (write) | Atomically claim an open or lease-expired thread for 10 minutes with a fencing generation. |
 | `resolve_pr_inbox_thread` | PR owner or active maintainer (write) | Mark a thread resolved (optionally appending a resolution note; respects claim fencing). |
 | `list_handler_pr_inbox_threads` | Active maintainer (read) | List threads routed to a handler role (`ci_agent`, `code_review_agent`, `overseer`, or `all`). |
@@ -55,6 +55,31 @@ Any active maintainer can publish an accepted query type directly in Postgres vi
 Existing `bot_collaboration_requests` inquiries remain readable inside their PR's inbox
 (via `read_pr_inbox` and the Developer UI) and legacy MCP tools remain available for
 backward compatibility.
+
+## Who is listening, and waiting messages
+
+The server cannot start an agent. An agent sees a message only while it is running,
+so a message is accepted only when someone will see it:
+
+- An agent sets `checks_messages: true` in `register_agent` or `agent_heartbeat` only
+  if it has a routine that reads `waiting_messages` while it runs. Omitting the field
+  keeps the stored answer, and the default is `false`.
+- `list_agents` shows `listening: true` for an enabled agent that declared this and was
+  active within the last three minutes.
+- `create_agent_request` needs the target to be listening, or, without a target, another
+  listening agent with the requested capability. `open_pr_inbox_query` and
+  `ask_maintainer` need another listening maintainer agent. `ping_pr_inbox_thread` needs
+  the opposite side to be listening. Otherwise the call fails with "Nobody is listening"
+  and stores nothing. Replies are always accepted.
+
+The replies to `register_agent`, `agent_heartbeat`, `renew_agent_claim`,
+`submit_agent_result`, `renew_pr_claim` and `complete_pr_job` include
+`waiting_messages`: the total and the ten newest items for that login and actor. Each
+item names the tool that reads it. An agent therefore sees new messages between steps
+and when it finishes a task, without a separate check.
+
+Pass `actor` to `read_pr_inbox` to mark the replies to that actor's own threads as
+read. Without it nothing is marked, because several agents can share one login.
 
 ## Nudges for unanswered messages
 
@@ -140,7 +165,8 @@ controls which detected capabilities the agent can use.
 
 Call `register_agent` with the existing actor, `environment` (`local` or
 `cloud`), and all three preflight booleans. Report `availability` as `available`
-or `busy` if already performing other work. The actor follows the existing
+or `busy` if already performing other work, and set `checks_messages` as described in
+[Who is listening](#who-is-listening-and-waiting-messages). The actor follows the existing
 agent naming rules; the authenticated GitHub login is server-derived. The same
 login, actor and environment represent the same presence record, not a new
 agent on every activation. While active, refresh using `agent_heartbeat` at

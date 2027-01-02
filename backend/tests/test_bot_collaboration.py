@@ -58,6 +58,14 @@ def mailbox(client, github, monkeypatch):
     with db.get_connection() as connection:
         connection.execute("TRUNCATE bot_collaboration_requests RESTART IDENTITY")
         connection.execute("TRUNCATE bot_collaboration_github_attempts")
+        connection.execute("""
+            INSERT INTO agent_work_agents(github_user_id, login, login_lower, actor, environment, repo_access,
+                workspace_write, docker_access, created_at, last_active_at, preflight_checked_at, checks_messages)
+            VALUES (%s, %s, %s, 'listener', 'local', TRUE, TRUE, TRUE, clock_timestamp(), clock_timestamp(),
+                clock_timestamp(), TRUE)
+            ON CONFLICT (github_user_id, actor, environment) DO UPDATE SET
+                last_active_at = EXCLUDED.last_active_at, checks_messages = TRUE
+        """, (str(MAINTAINER_ID), MAINTAINER, MAINTAINER))
 
     def token(login, user_id, **overrides):
         github["id"] = user_id

@@ -969,7 +969,7 @@ def test_agent_work_mcp_register_and_route_test_request(client, github, agent_wo
     for token, agent, docker in ((requester, requester_args, False), (executor, executor_args, True)):
         registered = call(
             client, token, "register_agent", **agent,
-            repo_access=True, workspace_write=True, docker_access=docker,
+            repo_access=True, workspace_write=True, docker_access=docker, checks_messages=True,
         )
         assert registered["isError"] is False, registered
 
@@ -1079,3 +1079,30 @@ def test_maintainer_settings_do_not_grant_secret_access(client, github, monkeypa
     finally:
         with db.get_connection() as conn:
             conn.execute("TRUNCATE dev_secret_history, dev_secret_values")
+
+
+def test_waiting_messages_arrive_with_replies_agents_already_get(client, github, monkeypatch):
+    from app import agent_work
+    monkeypatch.setenv("FEEDBACK_MCP_WRITERS", "jayeshvenkat, second-writer")
+    suffix = uuid.uuid4().hex[:8]
+    sender = sign_in(client, github, "jayeshvenkat")[1]["access_token"]
+    receiver = sign_in(client, github, "second-writer")[1]["access_token"]
+    checks = dict(environment="local", repo_access=True, workspace_write=True, docker_access=True, checks_messages=True)
+    me = {"actor": "from-" + suffix, "environment": "local"}
+    them = {"actor": "to-" + suffix, "environment": "local"}
+    call(client, sender, "register_agent", **{**checks, **me})
+    target = call(client, receiver, "register_agent", **{**checks, **them})["structuredContent"]
+    assert target["agent"]["listening"] is True
+    sent = call(client, sender, "create_agent_request", **me, capability="build", title="Ping " + suffix,
+                instructions="Check this.", target_agent_id=target["agent"]["agent_id"], idempotency_key="ping-" + suffix)
+    request_id = sent["structuredContent"]["request"]["request_id"]
+    beat = call(client, receiver, "agent_heartbeat", **them)["structuredContent"]
+    assert request_id in [m.get("request_id") for m in beat["waiting_messages"]["messages"]]
+
+    # A failed lookup must not turn a saved heartbeat into an error.
+    def broken(*_):
+        raise RuntimeError("lookup down")
+    monkeypatch.setattr(agent_work, "waiting_messages", broken)
+    beat = call(client, receiver, "agent_heartbeat", **them)
+    assert beat["isError"] is False
+    assert "waiting_messages" not in beat["structuredContent"]

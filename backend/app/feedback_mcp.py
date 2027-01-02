@@ -381,6 +381,11 @@ TOOLS.extend(
 # even for discovery/read tools. Read-only annotations describe mutation behavior,
 # not OAuth scope. The domain rechecks agent/participant authorization on every call.
 AGENT_WORK_TOOL_NAMES = agent_work.TOOL_NAMES
+# Calls agents already make while working and when finishing a task.
+WAITING_MESSAGE_TOOLS = frozenset((
+    "register_agent", "agent_heartbeat", "renew_agent_claim", "submit_agent_result",
+    "renew_pr_claim", "complete_pr_job",
+))
 TOOLS.extend(
     _tool(item["name"], item["title"], item["description"],
           _schema(item["properties"], tuple(item["required"])), WRITE,
@@ -593,6 +598,20 @@ def _setting_call(name, arguments, identity):
 
 
 def _call(name: str, arguments: dict, identity: Identity) -> object:
+    result = _call_tool(name, arguments, identity)
+    if name in WAITING_MESSAGE_TOOLS and isinstance(result, dict):
+        # The tool's own work is already saved: a failed lookup must not look
+        # like a failed heartbeat, renewal or completion.
+        try:
+            waiting = agent_work.waiting_messages(identity, pr_lifecycle._actor(arguments["actor"]))
+        except Exception:
+            log.exception("Could not list waiting agent messages")
+        else:
+            result = {**result, "waiting_messages": waiting}
+    return result
+
+
+def _call_tool(name: str, arguments: dict, identity: Identity) -> object:
     schema = TOOLS_BY_NAME[name]["inputSchema"]
     unknown = sorted(set(arguments) - set(schema["properties"]))
     if unknown:
