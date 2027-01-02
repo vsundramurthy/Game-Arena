@@ -1,0 +1,12 @@
+.bench-page { overflow: auto; }
+.bench-content { padding: 1rem; overflow: auto; min-height: 0; }
+.bench-controls, .bench-legend { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; margin: 1rem 0; }
+.bench-controls label { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.bench-controls select, .bench-controls input { max-width: 100%; color: inherit; background: #222731; padding: .4rem; }
+.bench-table { overflow-x: auto; }
+.bench-table table { border-collapse: collapse; width: 100%; text-align: left; }
+.bench-table th, .bench-table td { padding: .6rem; border-bottom: 1px solid #59606c; white-space: nowrap; }
+.bench-table small { display: block; opacity: .7; }
+.bench-chart { width: min(100%, 760px); display: block; }
+
+.bench-times { display: flex; justify-content: space-between; max-width: 760px; color: var(--muted); font-size: 12px; }

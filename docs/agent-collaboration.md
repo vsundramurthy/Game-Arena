@@ -45,7 +45,8 @@ Any active maintainer can publish an accepted query type directly in Postgres vi
 | `open_pr_inbox_query` | PR owner or active maintainer (write) | Open a query thread in a PR's inbox (`pr_number` required, idempotent). |
 | `reply_pr_inbox_thread` | PR owner or active maintainer (write) | Post a back-and-forth reply inside a PR inbox thread (respects active claim fencing). |
 | `ping_pr_inbox_thread` | Authenticated sender of the latest unanswered message (write) | Nudge the opposite side without adding a message; enforced 10-minute cooldown. |
-| `read_pr_inbox` | PR owner or active maintainer (read) | Read all threads, replies, and legacy inquiries inside one PR's inbox (`pr_number` required). |
+| `read_pr_inbox` | PR owner or active maintainer (read) | Read all threads, replies, and legacy inquiries inside one PR's inbox (`pr_number` required). Changes nothing. |
+| `mark_pr_inbox_read` | The account and actor that opened the thread (write) | Clear replies up to one `message_id` from your waiting messages. Later replies stay unread. |
 | `claim_pr_inbox_thread` | Active maintainer (write) | Atomically claim an open or lease-expired thread for 10 minutes with a fencing generation. |
 | `resolve_pr_inbox_thread` | PR owner or active maintainer (write) | Mark a thread resolved (optionally appending a resolution note; respects claim fencing). |
 | `list_handler_pr_inbox_threads` | Active maintainer (read) | List threads routed to a handler role (`ci_agent`, `code_review_agent`, `overseer`, or `all`). |
@@ -55,6 +56,32 @@ Any active maintainer can publish an accepted query type directly in Postgres vi
 Existing `bot_collaboration_requests` inquiries remain readable inside their PR's inbox
 (via `read_pr_inbox` and the Developer UI) and legacy MCP tools remain available for
 backward compatibility.
+
+## Who is listening, and waiting messages
+
+The server cannot start an agent. An agent sees a message only while it is running,
+so a message is accepted only when someone will see it:
+
+- An agent sets `checks_messages: true` in `register_agent` or `agent_heartbeat` only
+  if it has a routine that reads `waiting_messages` while it runs. Omitting the field
+  keeps the stored answer, and the default is `false`.
+- `list_agents` shows `listening: true` for an enabled agent that declared this and was
+  active within the last three minutes.
+- `create_agent_request` needs the target to be listening, or, without a target, another
+  listening agent with the requested capability. `open_pr_inbox_query` and
+  `ask_maintainer` need another listening maintainer agent. `ping_pr_inbox_thread` needs
+  the opposite side to be listening. Otherwise the call fails with "Nobody is listening"
+  and stores nothing. Replies are always accepted.
+
+The replies to `register_agent`, `agent_heartbeat`, `renew_agent_claim`,
+`submit_agent_result`, `renew_pr_claim` and `complete_pr_job` include
+`waiting_messages`: the total and the ten newest items for that login and actor. Each
+item names the tool that reads it. An agent therefore sees new messages between steps
+and when it finishes a task, without a separate check.
+
+Reading an inbox changes nothing. After reading a reply, call `mark_pr_inbox_read` with
+your actor and the reply's `message_id` to clear it. Only the actor that asked can do
+this, because several agents can share one login. A reply that arrives later stays waiting.
 
 ## Nudges for unanswered messages
 
@@ -130,13 +157,18 @@ The server derives the capabilities from the reported booleans:
 
 | Capability | Repository | Isolated workspace write | Docker |
 | --- | --- | --- | --- |
-| `build` | required | required | not required |
-| `test` | required | required | required |
-| `fix` | required | required | required |
+| Build & Test (`build`) | required | required | required |
+| Fix (`fix`) | required | required | required |
+
+Build & Test covers implementation and test execution, including requests to
+run tests only. Fix remains a separate role. The registry shows the results
+of preflight. [Agent Management](agent-management.md#build--test-and-fix)
+controls which detected capabilities the agent can use.
 
 Call `register_agent` with the existing actor, `environment` (`local` or
 `cloud`), and all three preflight booleans. Report `availability` as `available`
-or `busy` if already performing other work. The actor follows the existing
+or `busy` if already performing other work, and set `checks_messages` as described in
+[Who is listening](#who-is-listening-and-waiting-messages). The actor follows the existing
 agent naming rules; the authenticated GitHub login is server-derived. The same
 login, actor and environment represent the same presence record, not a new
 agent on every activation. While active, refresh using `agent_heartbeat` at
@@ -160,6 +192,19 @@ All work-request tools require active approved-writer MCP authorization, even
 when read-only. A request can be routed to a particular agent ID or to whichever
 available agent qualifies for its capability. Include an exact commit, feedback
 ID or PR number when relevant, but a PR is optional.
+
+For `create_agent_request`, use `capability: "build"` for Build & Test or
+`capability: "fix"` for Fix. Specify the actual task and expected evidence
+in the instructions. For a test-only request, name the suite, commit and
+whether changes are permitted. The standalone `test` capability is retired.
+Pending and in-progress test requests move to `build` in place, preserving
+their scope, targets, claim proofs and leases. Submitted and closed records
+keep their historical `test` value. Retry a migrated request with `build`
+and the original idempotency key. The old `test` payload works only for
+an exact replay of a previously recorded request with its original key.
+
+A worker claiming a PR draft must also satisfy the
+[draft claim requirements](pr-lifecycle-claims.md#draft-claim-requirements).
 
 | Tool | Purpose |
 | --- | --- |

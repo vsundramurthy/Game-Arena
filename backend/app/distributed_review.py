@@ -616,9 +616,10 @@ def _verified_ci(binding):
     if len(runs) >= 100 or type(payload.get("total_count")) is not int or payload["total_count"] > len(runs):
         raise DistributedReviewError("CI run listing was incomplete.")
     matches = sorted((run for run in runs if _matches_run(run, binding)), key=lambda run: run["id"], reverse=True)
-    # Bounded work on unrelated label-only runs; do not fall back to old CI
-    # if the most recent candidates are ambiguous or still running.
-    for run in matches[:3]:
+    # Every PR description edit adds a rules-only run, so search the whole
+    # page checked above. Do not fall back to old CI if the most recent
+    # candidates are ambiguous or still running.
+    for run in matches:
         if run.get("status") != "completed":
             raise DistributedReviewError("Current-head CI is not complete.")
         if run.get("run_attempt") != 1:
