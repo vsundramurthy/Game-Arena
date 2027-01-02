@@ -111,7 +111,16 @@ class MaintainerCiTests(TestCase):
                 self.blocked()
         self.jobs[10] = [j for j in jobs if j["name"] != SHARDS[1]] + [third]
         self.blocked()
-        self.jobs[10] = jobs + [third, dict(jobs[0], name="security-backend (4)")]
+        fourth = dict(jobs[0], name="security-backend (4)")
+        self.jobs[10] = jobs + [third, fourth]
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=False), 10)
+        for conclusion in ("skipped", "failure", "cancelled"):
+            with patch.dict(fourth, conclusion=conclusion):
+                self.blocked()
+        # A gap means a shard never reported; a fifth is more than the planner may create.
+        self.jobs[10] = jobs + [fourth]
+        self.blocked()
+        self.jobs[10] = jobs + [third, fourth, dict(jobs[0], name="security-backend (5)")]
         self.blocked()
 
     def test_job_evidence_is_bound_and_unique(self):
@@ -163,9 +172,41 @@ class MaintainerCiTests(TestCase):
         self.blocked()
         self.jobs[13][0]["conclusion"] = "failure"
         self.blocked()
-        self.jobs[13][0]["conclusion"] = "success"
-        self.add_run(14, LOBBY, ("enforce-rules",), tuple(n for n in FULL if n != "enforce-rules"))
+
+    def rules_only(self, number):
+        return self.add_run(number, LOBBY, ("enforce-rules",), tuple(n for n in FULL if n != "enforce-rules"))
+
+    def test_rule_edits_never_hide_a_full_run_on_a_complete_page(self):
+        # Feedback #462: PR #445 had five description edits after its green run.
+        edits = 0
+        for target in (5, 20, review.MAX_LIST - 2):  # The last puts the full run at the end of the page.
+            while edits < target:
+                self.rules_only(20 + edits)
+                edits += 1
+            self.requests.reset_mock()
+            self.assertEqual(maintainer_ci.verify(BINDING, protected=False), 10)
+            self.assertEqual(self.requests.call_count, 5 + edits)
+        # One more fills the page, so older runs may be missing: refuse without reading any.
+        self.requests.reset_mock()
+        self.rules_only(20 + edits)
         self.blocked()
+        self.assertEqual(self.requests.call_count, 1)
+
+    def test_unsafe_runs_between_rule_edits_are_never_skipped(self):
+        for number in range(20, 25):
+            self.rules_only(number)
+        middle = self.runs[LOBBY][3]
+        for changed in (dict(status="in_progress"), dict(run_attempt=2), dict(conclusion="failure")):
+            with self.subTest(changed=changed), patch.dict(middle, changed):
+                self.blocked()
+        with patch.dict(self.jobs[22][0], conclusion="failure"):
+            self.blocked()
+        newer = self.add_run(19, LOBBY, FULL + SHARDS)
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=False), 19)
+        security = next(job for job in self.jobs[19] if job["name"] == "security")
+        with patch.dict(newer, conclusion="failure"), patch.dict(security, conclusion="failure"):
+            with self.assertRaises(maintainer_ci.SelectedJobFailed):
+                maintainer_ci.verify(BINDING, protected=False)
 
     def waiting(self):
         self.runs[LOBBY][0]["conclusion"] = "failure"
@@ -193,6 +234,40 @@ class MaintainerCiTests(TestCase):
                 result = "failure"
                 with self.subTest(job=job["name"]), patch.dict(job, conclusion=result):
                     self.blocked(protected=True)
+
+    def test_newer_passing_rules_run_clears_the_wait(self):
+        # Feedback #525: on PR #526 only the description was wrong. Waiting for a
+        # review-event run blocked the review claim that would have created it.
+        self.waiting()
+        edit = self.rules_only(12)
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=True), 10)
+        self.blocked(protected=False)
+        for changed in (dict(status="in_progress"), dict(run_attempt=2), dict(conclusion="failure"),
+                        dict(head_sha="b" * 40), dict(pull_requests=[{"number": 7}])):
+            with self.subTest(changed=changed), patch.dict(edit, changed):
+                self.blocked(protected=True)
+        for conclusion in ("failure", "skipped", "cancelled"):
+            with self.subTest(rules=conclusion), patch.dict(self.jobs[12][0], conclusion=conclusion):
+                self.blocked(protected=True)
+        for name in ("security", SHARDS[0]):
+            job = next(job for job in self.jobs[10] if job["name"] == name)
+            with self.subTest(job=name), patch.dict(job, conclusion="failure"):
+                with self.assertRaises(maintainer_ci.SelectedJobFailed):
+                    maintainer_ci.verify(BINDING, protected=True)
+
+    def test_newest_rules_result_decides_the_wait(self):
+        self.waiting()
+        self.rules_only(12)
+        # A later edit that fails the rules waits again.
+        broken = self.rules_only(13)
+        broken["conclusion"] = self.jobs[13][0]["conclusion"] = "failure"
+        self.blocked(protected=True)
+        self.rules_only(14)
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=True), 10)
+        # A dismissed approval fails the review-event check after that pass.
+        dismissed = self.add_run(15, RULES, ("enforce-rules",))
+        with patch.dict(dismissed, conclusion="failure"), patch.dict(self.jobs[15][0], conclusion="failure"):
+            self.blocked(protected=True)
 
     def test_latest_review_must_have_its_own_green_rules_job(self):
         self.add_run(12, RULES, ("enforce-rules",))

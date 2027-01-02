@@ -26,7 +26,7 @@ def github(monkeypatch):
     checks = [dict(green, name=name, head_sha=HEAD, completed_at=pr["updated_at"],
                    app=dict(slug="github-actions")) for name in git._REQUIRED]
     approval = dict(user=dict(login=git._MERGE_APP, type="Bot"),
-                    state="APPROVED", body="driven by reviewer(review)", commit_id=HEAD)
+                    state="APPROVED", body=f"driven by reviewer(review). Head: {HEAD}", commit_id=HEAD)
     data = {
         "user": dict(login="Maint"),
         "collaborators/maint/permission": dict(user=dict(login="maint"), role_name="maintain"),
@@ -54,7 +54,7 @@ def github(monkeypatch):
 
 
 @pytest.mark.parametrize("reason", ["held", "draft", "owner", "fixer", "stale", "approval",
-                                    "changes", "ci", "main", "protected", "driver", "identity", "transfer"])
+                                    "changes", "ci", "main", "protected", "driver", "moved", "no-head", "quoted-head", "no-body", "identity", "transfer"])
 def test_blocked_before_write(github, reason):
     data, writes = github
     pr, approval = data["pulls/12"], data["pulls/12/reviews"][0]
@@ -75,7 +75,15 @@ def test_blocked_before_write(github, reason):
     elif reason == "protected":
         data["pulls/12/files"][0].update(status="renamed", previous_filename="AGENTS.md")
     elif reason == "driver":
-        approval["body"] = "driven by reviewer(builder)"
+        approval["body"] = f"driven by reviewer(builder). Head: {HEAD}"
+    elif reason == "moved":  # GitHub re-attached an old approval to the new head.
+        approval["body"] = f"driven by reviewer(review). Head: {MAIN}"
+    elif reason == "no-head":
+        approval["body"] = "driven by reviewer(review)"
+    elif reason == "quoted-head":
+        approval["body"] = f"driven by reviewer(review). Head: {MAIN}\n\nHead: {HEAD}"
+    elif reason == "no-body":
+        approval["body"] = None
     actor = {"owner": "build", "fixer": "builder"}.get(reason, "ci-agent")
     with pytest.raises(HTTPException):
         asyncio.run(git.dispatch(12, HEAD, actor, "builder",
@@ -140,7 +148,7 @@ def test_self_approval_cannot_clear_changes(github):
     data, writes = github
     reviews = data["pulls/12/reviews"]
     reviews[0].update(id=1, state="CHANGES_REQUESTED", submitted_at="2026-02-01T00:00:00Z")
-    reviews.append(dict(reviews[0], id=2, state="APPROVED", body="driven by author(builder)"))
+    reviews.append(dict(reviews[0], id=2, state="APPROVED", body=f"driven by author(builder). Head: {HEAD}"))
     reviews.append(dict(reviews[0], id=3, state="APPROVED", user=dict(login="maint", type="User")))
     with pytest.raises(HTTPException) as exc:
         asyncio.run(git.preflight(*ARGS))

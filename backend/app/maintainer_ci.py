@@ -8,6 +8,7 @@ _SHARDS = (
     {"security-backend (1)"},
     {"security-backend (1)", "security-backend (2)"},
     {"security-backend (1)", "security-backend (2)", "security-backend (3)"},
+    {"security-backend (1)", "security-backend (2)", "security-backend (3)", "security-backend (4)"},
 )
 _SKIP_ONLY = review.OPTIONAL_SKIPPED - {"notify-green"}
 
@@ -49,10 +50,11 @@ def _runs(binding, workflow, event="pull_request"):
     return sorted(matches.values(), key=lambda run: run["id"], reverse=True)
 
 
-def _jobs(run):
-    if (run.get("status") != "completed" or type(run.get("run_attempt")) is not int
-            or run["run_attempt"] != 1):
-        raise review.DistributedReviewError("CI must be complete on its first attempt.")
+def _jobs(run, check):
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] != 1:
+        raise review.DistributedReviewError(f"{check} requires first-attempt evidence.")
+    if run.get("status") != "completed":
+        raise review.DistributedReviewError(f"{check} has not finished.")
     jobs = {}
     for job in _page(f"/actions/runs/{run['id']}/jobs", "jobs", filter="latest"):
         name = job.get("name")
@@ -67,21 +69,28 @@ def _jobs(run):
 
 def _lobby(binding, protected):
     waiting = 0
+    rules_passed = False
     # Body/title edits recheck rules only. Never piece together a full run
     # from multiple attempts or look past a failed or in-progress full run.
-    for run in _runs(binding, "lobby-smoke")[:3]:
-        jobs = _jobs(run)
+    # Every edit adds a run, so search the whole page that _runs verified.
+    for run in _runs(binding, "lobby-smoke"):
+        jobs = _jobs(run, "Lobby startup")
         if any(result in ("failure", "timed_out") for name, result in jobs.items()
                if not (protected and name == "enforce-rules")):
             raise SelectedJobFailed("A selected current-head Lobby startup job failed.")
         if not _FULL <= jobs.keys():
-            raise review.DistributedReviewError("A mandatory Lobby startup job is missing.")
+            raise review.DistributedReviewError("Missing required jobs: " + ", ".join(sorted(_FULL - jobs.keys())))
         if (protected and run.get("conclusion") == "failure" and jobs["enforce-rules"] == "failure"):
-            # A later review-event checker must revalidate the same rules.
+            # A later checker must revalidate the same rules: either a newer
+            # Lobby run that passed them, such as one started by a corrected
+            # description, or a review-event run. Runs are read newest first.
             # Other rule failures remain red on that check.
-            waiting = max(waiting, run["id"])
+            if not rules_passed:
+                waiting = max(waiting, run["id"])
         elif run.get("conclusion") != "success" or jobs["enforce-rules"] != "success":
             raise review.DistributedReviewError("Current-head Lobby startup rules failed.")
+        else:
+            rules_passed = True
         del jobs["enforce-rules"]
         if all(jobs[name] == "skipped" for name in _FULL - {"enforce-rules"}):
             if any(result != "skipped" or name not in _FULL | review.OPTIONAL_SKIPPED
@@ -100,7 +109,7 @@ def _lobby(binding, protected):
 
 
 def _single_job(run, name, *, approval_may_be_pending=False):
-    jobs = _jobs(run)
+    jobs = _jobs(run, name)
     if jobs.get(name) in ("failure", "timed_out") and not approval_may_be_pending:
         raise SelectedJobFailed(f"Current-head {name} failed.")
     if run.get("conclusion") != "success" or jobs != {name: "success"}:

@@ -5,7 +5,7 @@ from threading import Barrier
 
 import pytest
 
-from app import db, pr_lifecycle as jobs, pr_workflow as flow
+from app import agent_management, agent_work, db, pr_lifecycle as jobs, pr_workflow as flow
 from app.mcp_oauth import Identity, READ, WRITE
 from tools.feedback import FeedbackClose, apply_close
 from test_pr_lifecycle import args, proof, report, clock, claim_db, HEAD, OTHER_HEAD, LOGIN  # noqa: F401
@@ -16,8 +16,30 @@ OWNER = Identity(LOGIN, "101", AUTHOR.scopes)
 PR = 43202
 
 
+def register_builder(identity=AUTHOR, actor="chatgpt", environment="local", docker=True):
+    return agent_work.dispatch("register_agent", dict(actor=actor, environment=environment,
+                               repo_access=True, workspace_write=True, docker_access=docker), identity)["agent"]
+
+
 @pytest.fixture
-def live(claim_db, clock, monkeypatch):
+def builders(claim_db):
+    with db.get_connection() as conn:
+        conn.execute("TRUNCATE agent_work_events, agent_work_requests, agent_work_agents, agent_management_config")
+        for person, role in [(AUTHOR, "contributor"), (OWNER, "owner")]:
+            conn.execute("""INSERT INTO approved_contributors
+                (github_login,github_login_lower,role,status,added_by) VALUES (%s,%s,%s,'active','workflow433')
+                ON CONFLICT (github_login_lower) DO NOTHING""", (person.login, person.login, role))
+    register_builder()
+    register_builder(OWNER, "astra")
+    register_builder(OWNER)
+    yield
+    with db.get_connection() as conn:
+        conn.execute("TRUNCATE agent_work_events, agent_work_requests, agent_work_agents, agent_management_config")
+        conn.execute("DELETE FROM approved_contributors WHERE added_by='workflow433'")
+
+
+@pytest.fixture
+def live(builders, clock, monkeypatch):
     with db.get_connection() as conn:
         conn.execute("TRUNCATE pr_workflow, dev_lifecycle_log, pr_workflow_hints")
         conn.execute("UPDATE agent_management_ci SET review_policy='shadow_only', paused=false")
@@ -287,6 +309,7 @@ def test_interrupted_ready_requires_observation_and_new_generation(live, clock):
     action(current, "mark_ready")
     live["state"] = "ready"
     clock[0] += timedelta(minutes=8)
+    register_builder(docker=False)
     new = claim(live, jobs.DRAFT, run="recovery")
     with pytest.raises(jobs.LifecycleError):
         action(current, "mark_ready", done=True)
@@ -440,6 +463,7 @@ def test_main_push_wakes_merge_without_waiting_for_retry(live, clock):
     finish(claim(live, jobs.REVIEW, OWNER), OWNER, outcome="approved")
     live.update(main_green=False)
     assert sync()["reason"] == "merge_prerequisites"
+    assert log()[0]["details"] == "Main CI has not been verified."
     live.update(main_green=True)
     clock[0] += timedelta(seconds=1)
     assert not discover("merge")
@@ -463,6 +487,7 @@ def test_failed_read_preserves_hint_until_retry(live, clock, monkeypatch):
     assert not discover("review")
     assert not discover("review")
     assert len(reads) == 1
+    assert log()[0]["details"] == "unavailable"
     clock[0] += timedelta(minutes=3)
     assert [row["pr_number"] for row in discover("review")] == [PR]
     assert len(reads) == 2
@@ -614,6 +639,50 @@ def test_ready_change_claim_converts_before_fix_and_requests_review(live, new_he
     assert sync()["state"] == "review_requested"
 
 
+def test_draft_checks_docker_in_exact_worker_environment(live):
+    register_builder(docker=False)
+    register_builder(environment="cloud")
+    with pytest.raises(jobs.LifecycleError, match="Docker"):
+        claim(live, jobs.DRAFT)
+    assert state() is None
+    current = claim(live, jobs.DRAFT, worker_id="cloud-standby")
+    assert state()["worker_id"] == "cloud-standby"
+    register_builder(environment="cloud", docker=False)
+    with pytest.raises(jobs.LifecycleError, match="Docker"):
+        flow.dispatch("renew_pr_claim", current, AUTHOR)
+    with pytest.raises(jobs.LifecycleError, match="Docker"):
+        action(current, "mark_ready")
+    flow.dispatch("release_pr_claim", current, AUTHOR)
+    register_builder()
+    assert claim(live, jobs.DRAFT, run="restored")["generation"] > current["generation"]
+
+
+def test_draft_revalidates_registration_after_live_lookup(live, monkeypatch):
+    def lose_docker(*args):
+        register_builder(docker=False)
+        return live.copy()
+
+    monkeypatch.setattr(flow, "_observe", lose_docker)
+    with pytest.raises(jobs.LifecycleError, match="Docker"):
+        claim(live, jobs.DRAFT)
+    assert state() is None
+
+
+def test_draft_rejects_inactive_or_disabled_build_role(live):
+    with db.get_connection() as conn:
+        conn.execute("UPDATE agent_work_agents SET last_active_at=now()-interval '4 minutes'")
+    with pytest.raises(jobs.LifecycleError, match="presence"):
+        claim(live, jobs.DRAFT)
+    agent = register_builder()
+    agent_management.update_agent(agent["agent_id"], roles=["fix"], enabled=True, concurrency_limit=1,
+                                  revision=0, admin_user_id="123")
+    with pytest.raises(jobs.LifecycleError, match="qualified build"):
+        claim(live, jobs.DRAFT)
+    with pytest.raises(jobs.LifecycleError, match="authenticated PR workflow"):
+        jobs.dispatch("claim_pr_job", args(PR, live["feedback_id"], job_type=jobs.DRAFT), AUTHOR.login, identity=AUTHOR)
+    assert state() is None
+
+
 def test_first_repair_claim_cannot_take_untracked_fresh_draft(live):
     assert state() is None
     assert claim(live, jobs.READY, OWNER, actor="grok-bot") == "draft_requested"
@@ -623,9 +692,120 @@ def test_first_repair_claim_cannot_take_untracked_fresh_draft(live):
         assert jobs._feedback(conn, live["feedback_id"], AUTHOR.login, "chatgpt") == "in_progress"
     assert sync()["state"] == "draft_requested"
     assert claim(live, jobs.READY, OWNER, actor="claude") == "draft_requested"
+    register_builder(OWNER, "claude")
     with pytest.raises(jobs.LifecycleError, match="abandoned work"):
         claim(live, jobs.DRAFT, OWNER, actor="claude")
     assert claim(live, jobs.DRAFT)["generation"] == 1
+
+
+@pytest.mark.parametrize("kind", [jobs.DRAFT, jobs.READY])
+def test_merged_ready_recovery_only_after_expiry_and_same_head(live, clock, kind):
+    if kind == jobs.READY:
+        live.update(mergeable=False)
+        sync()
+    current = claim(live, kind)
+    action(current, "mark_ready")
+    live.update(state="merged", merge_sha=OTHER_HEAD)
+    assert sync()["state"] == flow.STAGES[kind] + "_in_progress"
+    clock[0] += timedelta(minutes=6)
+    assert sync()["reason"] == "cooldown"
+    clock[0] += timedelta(minutes=3)
+    live["head_sha"] = "c" * 40
+    assert sync()["state"] == flow.STAGES[kind] + "_requested"
+    live["head_sha"] = HEAD
+    assert sync()["state"] == "validation_requested"
+    assert state()["head_sha"] == OTHER_HEAD
+    with db.get_connection() as conn:
+        job = jobs._get(conn, PR, kind)
+        assert job["completed_at"] and not job["active_action"] and not job["last_verified_action"]
+    assert [e["action"] for e in log()].count("ready_superseded_by_merge") == 1
+    with pytest.raises(jobs.LifecycleError):
+        finish(current)
+
+
+def test_missed_push_rechecks_convert_to_draft_after_retry(live, clock):
+    live.update(state="ready", mergeable=False)
+    assert sync()["reason"] == "convert_to_draft"
+    live.update(head_sha=OTHER_HEAD, mergeable=True)
+    assert not discover("review")
+    clock[0] += flow.RETRY
+    assert [job["head_sha"] for job in discover("review")] == [OTHER_HEAD]
+
+
+@pytest.mark.parametrize("problem", [dict(ci="failed"), dict(mergeable=False), dict(verdict="changes_requested")])
+def test_change_request_settled_without_a_commit_returns_to_review(live, problem):
+    """Feedback #522: a corrected description needs no new commit, draft or claim."""
+    healthy = {key: live[key] for key in problem}
+    live.update(state="ready", **problem)
+    row = sync()
+    assert (row["state"], row["reason"]) == ("change_requested", "convert_to_draft")
+    assert claim(live, jobs.REVIEW, OWNER) == "convert_to_draft"
+    live.update(healthy)
+    row = sync()
+    assert (row["state"], row["reason"], row["head_sha"]) == ("review_requested", None, HEAD)
+    assert log()[1]["action"] == "reconciled"
+    reviewing = claim(live, jobs.REVIEW, OWNER)
+    with pytest.raises(jobs.LifecycleError, match="verdict"):
+        finish(reviewing, OWNER, outcome="approved")  # Settling never stands in for a review.
+
+
+@pytest.mark.parametrize("still", [dict(ci="pending"), dict(ci="failed"), dict(mergeable=None),
+                                   dict(mergeable=False), dict(verdict="changes_requested"), dict(state="draft")])
+def test_change_request_stays_until_live_evidence_is_clear(live, still):
+    live.update(state="ready", ci="failed")
+    assert sync()["state"] == "change_requested"
+    live.update(dict(ci="green") | still)
+    assert sync()["state"] == "change_requested"
+    assert claim(live, jobs.REVIEW, OWNER) in ("change_requested", "convert_to_draft")
+
+
+def test_settled_change_request_never_interrupts_an_active_repair(live, clock):
+    live.update(state="ready", ci="failed")
+    sync()
+    current = claim(live, jobs.READY)
+    live["ci"] = "green"
+    assert sync()["state"] == "change_in_progress"
+    action(current, "convert_to_draft")
+    clock[0] += timedelta(minutes=9)
+    assert sync()["state"] == "change_requested"  # The reserved write is reconciled first.
+
+
+def test_dashboard_reports_current_blocker_and_clears_after_success(live, clock):
+    from app.dev_git_workflow import dashboard
+
+    live.update(state="ready", ci="pending", ci_blocker="Missing current-head PR owner labels check.")
+    assert sync()["reason"] == "prerequisites"
+    def blocker():
+        return next(r for r in dashboard("review_requested", 50, 0)["rows"] if r["pr_number"] == PR)["blocker"]
+    assert blocker() == live["ci_blocker"] == log()[0]["details"]
+    clock[0] += flow.RETRY
+    live["mergeable"] = None
+    sync()
+    assert "mergeability" in blocker()
+    clock[0] += flow.RETRY
+    live.update(mergeable=True, ci="green")
+    sync()
+    assert blocker() is None
+
+
+def test_reconcile_after_verified_feedback_closure(live, clock):
+    live.update(state="merged", merge_sha=OTHER_HEAD)
+    current = claim(live, jobs.POST_MERGE)
+    for operation, status in [("mark_fixed", "fixed"), ("close_feedback", "closed")]:
+        action(current, operation)
+        apply_close(live["feedback_id"], FeedbackClose(status=status, pr_details=f"PR #{PR}"),
+                    f"{AUTHOR.login} (GitHub)")
+        action(current, operation, done=True)
+    assert sync()["state"] == "validation_in_progress"
+    clock[0] += timedelta(minutes=9)
+    live["merge_sha"] = "c" * 40
+    assert sync()["state"] == "validation_requested"
+    live["merge_sha"] = OTHER_HEAD
+    assert sync()["state"] == "closed"
+    assert sync()["state"] == "closed"
+    assert [e["action"] for e in log()].count("closure_reconciled") == 1
+    with db.get_connection() as conn:
+        assert jobs._get(conn, PR, jobs.POST_MERGE)["completed_at"]
 
 
 def test_same_account_review_through_the_app_needs_role_and_independence(live, clock, monkeypatch):
@@ -679,3 +859,71 @@ def test_same_account_exception_is_limited_to_the_app_owner(live):
     assert flow._review_app(live, (account, "claude", "maintainer"), "review") == flow.MERGE_APP_LOGIN
     assert flow._review_app(live, (account, "claude", "maintainer"), "merge") is None
     assert flow._review_app(live, (LOGIN, "grok-bot", "maintainer"), "review") is None
+
+
+def test_review_claim_mcp_reports_presence_and_role_without_leaking_details(live, monkeypatch):
+    from datetime import datetime, timezone
+    from app import agent_management as management, feedback_mcp as mcp
+
+    account = flow.MERGE_APP_OWNER_LOGIN
+    who = Identity(account, "893", AUTHOR.scopes)
+    live.update(state="ready", owner_login=account, author_login=account)
+    monkeypatch.setattr(flow, "is_mcp_owner", lambda identity, **kw: identity == who)
+    params = args(PR, live["feedback_id"], job_type=jobs.REVIEW, actor="claude")
+    last = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    for failure, code, action in (
+        (management.InactiveAgent(last), "AGENT_INACTIVE", "agent_heartbeat"),
+        (management.RoleUnavailable("private details"), "REVIEW_ROLE_REQUIRED", "get_agent_management_policy"),
+        (management.AgentManagementError("private details"), "REVIEW_ACCESS_REQUIRED", "registration"),
+    ):
+        def deny(*args):
+            raise failure
+
+        monkeypatch.setattr(management, "require_role", deny)
+        result = mcp._tool_result("claim_pr_job", params, who, "https://testserver")
+        assert result["isError"] and "private details" not in str(result)
+        data, text = result["structuredContent"], result["content"][0]["text"]
+        assert data["error_code"] == code and code in text
+        assert action in data["next_action"] and data["next_action"] in text
+        if code == "AGENT_INACTIVE":
+            assert data["last_active_at"] == last.isoformat() and last.isoformat() in text
+        else:
+            assert "last_active_at" not in data
+    assert state() is None
+    with db.get_connection() as conn:
+        assert jobs._get(conn, PR, jobs.REVIEW) is None
+
+
+def test_review_claim_mcp_retry_uses_existing_deadline(live):
+    from app import feedback_mcp as mcp
+
+    live.update(state="ready", ci="pending")
+    params = args(PR, live["feedback_id"], job_type=jobs.REVIEW)
+    for _ in range(2):
+        result = mcp._tool_result("claim_pr_job", params, OWNER, "https://testserver")
+        assert not result["isError"], result
+        data = result["structuredContent"]
+        assert not data["acquired"] and data["reason"] == "prerequisites"
+        assert data["error_code"] == "REVIEW_PREREQUISITES"
+        assert data["retry_at"] == state()["next_check_at"].isoformat()
+        assert data["retry_at"] in result["content"][0]["text"]
+        assert data["next_action"] in result["content"][0]["text"]
+    assert state()["lease_expires_at"] is None
+
+
+def test_review_mcp_stale_head_and_competing_claim(live):
+    from app import feedback_mcp as mcp
+
+    live.update(state="ready")
+    params = args(PR, live["feedback_id"], job_type=jobs.REVIEW, head=OTHER_HEAD)
+    stale = mcp._tool_result("claim_pr_job", params, OWNER, "https://testserver")
+    assert stale["isError"] and stale["structuredContent"]["error_code"] == "REVIEW_HEAD_CHANGED"
+    assert state() is None
+    claim(live, jobs.REVIEW, OWNER, run="winner")
+    params.update(head_sha=HEAD, invocation_id="second")
+    busy = mcp._tool_result("claim_pr_job", params, OWNER, "https://testserver")
+    assert not busy["isError"] and not busy["structuredContent"]["acquired"]
+    assert busy["structuredContent"]["error_code"] == "REVIEW_BUSY"
+    assert "winner" not in str(busy)
+    with db.get_connection() as conn:
+        assert jobs._get(conn, PR, jobs.REVIEW)["invocation_id"] == "winner"
