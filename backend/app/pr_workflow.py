@@ -193,8 +193,11 @@ def _classify(live, row):
     if state == "draft":
         change = (row and _stage(row) != "draft") or live["mergeable"] is False
         return ("change_requested" if change else "draft_requested"), head, None
+    # Some problems end without a new commit, such as a corrected description. Once live
+    # evidence is mergeable and green, an earlier change request no longer applies.
+    settled = live["mergeable"] is True and live["ci"] == "green"
     if (live["mergeable"] is False or live["ci"] == "failed" or live["verdict"] == "changes_requested"
-            or (row and _stage(row) == "change" and row["head_sha"] == head)):
+            or (row and _stage(row) == "change" and row["head_sha"] == head and not settled)):
         return "change_requested", head, "convert_to_draft"
     merge = (row and _stage(row) == "merge" and row["head_sha"] == head and live["verdict"] == "approved")
     target = "merge_requested" if merge else "review_requested"
