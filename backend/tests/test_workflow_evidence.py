@@ -204,7 +204,7 @@ def test_failed_selected_job_requires_completed_live_evidence(monkeypatch, job_s
 
 
 def test_vs_merge_bot_is_separate_review_principal_but_never_human_approval(ready, monkeypatch):
-    entry = {**_review(OTHER), "body": "Review by game-arena-vs-merge-bot[bot], driven by other(grok-bot).",
+    entry = {**_review(OTHER), "body": f"Review by game-arena-vs-merge-bot[bot], driven by other(grok-bot). Head: {HEAD}",
              "user": {"id": 999999, "login": "game-arena-vs-merge-bot[bot]", "type": "Bot"}}
     monkeypatch.setattr(review, "_fetch_pr_reviews", lambda number: [entry])
     monkeypatch.setattr(pr_workflow, "was_builder", lambda *args: False)
@@ -228,9 +228,10 @@ def test_app_approval_needs_a_named_driver_who_did_not_own_fix_or_build_the_head
         entry["body"] = body
         return evidence.observe(PR)["verdict"]
 
-    independent = f"Review by the App, driven by {binding['owner_login']}(other-agent)."
+    independent = f"Review by the App, driven by {binding['owner_login']}(other-agent). Head: {HEAD}"
     assert verdict(independent) == "approved"
-    for body in (None, "", "Approved.", f"Review by the App, driven by {owner}.", f"DRIVEN BY {owner.upper()}"):
+    for body in (None, "", "Approved.", f"Review by the App, driven by {owner}. Head: {HEAD}",
+                 f"DRIVEN BY {owner.upper()} HEAD: {HEAD}"):
         assert verdict(body) is None, body
     fixed_by_driver = {"fixer_login": binding["owner_login"], "fixer_actor": "other-agent"}
     with monkeypatch.context() as patch:
@@ -242,6 +243,24 @@ def test_app_approval_needs_a_named_driver_who_did_not_own_fix_or_build_the_head
     # A change request always blocks, whoever drove it.
     entry["state"] = "CHANGES_REQUESTED"
     assert verdict(None) == "changes_requested"
+
+
+def test_app_approval_moved_by_github_to_a_newer_head_does_not_count(ready, monkeypatch):
+    driver = "Review by the App, driven by other(grok-bot)."
+    entry = {**_review(OTHER), "user": {"id": 999999, "login": "game-arena-vs-merge-bot[bot]", "type": "Bot"}}
+    assert entry["commit_id"] == HEAD
+    monkeypatch.setattr(review, "_fetch_pr_reviews", lambda number: [entry])
+    monkeypatch.setattr(pr_workflow, "was_builder", lambda *args: False)
+    for body, verdict in [
+        (f"{driver} Head: {HEAD}\n\nApproved.", "approved"),
+        (f"{driver} Head: {HEAD.upper()}", "approved"),
+        (f"{driver} Head: {NEXT}\n\nApproved.", None),
+        (f"{driver} Head: {NEXT}\n\nHead: {HEAD}", None),
+        (f"{driver} Head: {HEAD[:8]}", None),
+        (f"{driver}\n\nHead: {HEAD}", None),
+    ]:
+        entry["body"] = body
+        assert evidence.observe(PR)["verdict"] == verdict, body
 
 
 def test_pr_workflow_independent_allows_vs_merge_bot_only_for_non_fixer_driving_agent(review_db):

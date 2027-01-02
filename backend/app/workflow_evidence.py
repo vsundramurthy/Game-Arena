@@ -12,6 +12,9 @@ _APPROVERS = Path(__file__).resolve().parents[2] / "tools" / "maintainer-approve
 _LOGIN = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
 _APP = "game-arena-grok-bot[bot]"
 _MERGE_APP = "game-arena-vs-merge-bot[bot]"
+# GitHub can move a review's commit_id to a newer head, so App approvals must also
+# name the head they reviewed on their first line, as app-review.yml writes it (#518).
+_REVIEWED_HEAD = re.compile(r"[^\n]*\bHead: ([0-9a-f]{40})\b", re.ASCII | re.IGNORECASE)
 _DRIVER = re.compile(r"\bdriven by ([\w-]+)\(([\w-]+)\)", re.ASCII | re.IGNORECASE)
 
 
@@ -78,6 +81,11 @@ def _trusted_human(login, user_id):
     raise LifecycleError("Unsupported approver configuration.")
 
 
+def _names_head(entry, head):
+    match = _REVIEWED_HEAD.match(entry.get("body") or "")
+    return bool(match) and match[1].casefold() == head
+
+
 def _independent_driver(conn, binding, entry):
     """The shared App is independent only when its named driving agent did not own or build this head."""
     from app.pr_workflow import _get, was_actor_builder
@@ -138,8 +146,9 @@ def _independent_reviews(conn, binding, reviews):
         elif login == _MERGE_APP and user["type"] == "Bot":
             # Dedicated review/merge App (App ID 6481788, installation 199830389):
             # separate principal from vsundramurthy; never satisfies human approval.
-            # Maintainers may merge their own PRs, so the review must name who drove it.
-            if entry["state"] == "APPROVED" and not _independent_driver(conn, binding, entry):
+            # Maintainers may merge their own PRs, so the review must name who drove it and which head it covers.
+            if entry["state"] == "APPROVED" and not (_names_head(entry, binding["head_sha"])
+                                                     and _independent_driver(conn, binding, entry)):
                 continue
         elif user["type"] != "User" or not _LOGIN.fullmatch(login):
             continue

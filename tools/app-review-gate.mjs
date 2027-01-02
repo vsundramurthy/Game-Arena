@@ -11,7 +11,7 @@
 import { pathToFileURL } from "node:url";
 import { parseLifecycleOwner } from "./check_pr_rules.mjs";
 import { ciProblems, HOLD_LABELS, readAll } from "./app-merge-gate.mjs";
-import { isMergeAppDrivingAgentIndependent, MERGE_APP_LOGIN, MERGE_APP_OWNER_LOGIN } from "./review_verdict.mjs";
+import { isMergeAppDrivingAgentIndependent, MERGE_APP_LOGIN, MERGE_APP_OWNER_LOGIN, reviewedHead } from "./review_verdict.mjs";
 
 // Keep in step with "Dedicated review and merge GitHub App" in AGENTS.md.
 export const APP_REVIEW_DRIVERS = {
@@ -62,7 +62,7 @@ export function evaluateAppReviewGate({
   }
 
   const decisive = reviews
-    .filter((r) => lower(r?.user?.login) === MERGE_APP_LOGIN && lower(r?.commit_id) === head &&
+    .filter((r) => lower(r?.user?.login) === MERGE_APP_LOGIN && lower(r?.commit_id) === head && reviewedHead(r) === head &&
       ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r?.state))
     .sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)) || a.id - b.id);
   if (decisive.length && decisive.at(-1).state === STATES[verdict]) {
