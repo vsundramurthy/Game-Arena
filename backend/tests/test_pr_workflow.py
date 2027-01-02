@@ -732,6 +732,44 @@ def test_missed_push_rechecks_convert_to_draft_after_retry(live, clock):
     assert [job["head_sha"] for job in discover("review")] == [OTHER_HEAD]
 
 
+@pytest.mark.parametrize("problem", [dict(ci="failed"), dict(mergeable=False), dict(verdict="changes_requested")])
+def test_change_request_settled_without_a_commit_returns_to_review(live, problem):
+    """Feedback #522: a corrected description needs no new commit, draft or claim."""
+    healthy = {key: live[key] for key in problem}
+    live.update(state="ready", **problem)
+    row = sync()
+    assert (row["state"], row["reason"]) == ("change_requested", "convert_to_draft")
+    assert claim(live, jobs.REVIEW, OWNER) == "convert_to_draft"
+    live.update(healthy)
+    row = sync()
+    assert (row["state"], row["reason"], row["head_sha"]) == ("review_requested", None, HEAD)
+    assert log()[1]["action"] == "reconciled"
+    reviewing = claim(live, jobs.REVIEW, OWNER)
+    with pytest.raises(jobs.LifecycleError, match="verdict"):
+        finish(reviewing, OWNER, outcome="approved")  # Settling never stands in for a review.
+
+
+@pytest.mark.parametrize("still", [dict(ci="pending"), dict(ci="failed"), dict(mergeable=None),
+                                   dict(mergeable=False), dict(verdict="changes_requested"), dict(state="draft")])
+def test_change_request_stays_until_live_evidence_is_clear(live, still):
+    live.update(state="ready", ci="failed")
+    assert sync()["state"] == "change_requested"
+    live.update(dict(ci="green") | still)
+    assert sync()["state"] == "change_requested"
+    assert claim(live, jobs.REVIEW, OWNER) in ("change_requested", "convert_to_draft")
+
+
+def test_settled_change_request_never_interrupts_an_active_repair(live, clock):
+    live.update(state="ready", ci="failed")
+    sync()
+    current = claim(live, jobs.READY)
+    live["ci"] = "green"
+    assert sync()["state"] == "change_in_progress"
+    action(current, "convert_to_draft")
+    clock[0] += timedelta(minutes=9)
+    assert sync()["state"] == "change_requested"  # The reserved write is reconciled first.
+
+
 def test_dashboard_reports_current_blocker_and_clears_after_success(live, clock):
     from app.dev_git_workflow import dashboard
 
