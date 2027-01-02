@@ -8,6 +8,7 @@ _SHARDS = (
     {"security-backend (1)"},
     {"security-backend (1)", "security-backend (2)"},
     {"security-backend (1)", "security-backend (2)", "security-backend (3)"},
+    {"security-backend (1)", "security-backend (2)", "security-backend (3)", "security-backend (4)"},
 )
 _SKIP_ONLY = review.OPTIONAL_SKIPPED - {"notify-green"}
 

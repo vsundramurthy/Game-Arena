@@ -111,7 +111,16 @@ class MaintainerCiTests(TestCase):
                 self.blocked()
         self.jobs[10] = [j for j in jobs if j["name"] != SHARDS[1]] + [third]
         self.blocked()
-        self.jobs[10] = jobs + [third, dict(jobs[0], name="security-backend (4)")]
+        fourth = dict(jobs[0], name="security-backend (4)")
+        self.jobs[10] = jobs + [third, fourth]
+        self.assertEqual(maintainer_ci.verify(BINDING, protected=False), 10)
+        for conclusion in ("skipped", "failure", "cancelled"):
+            with patch.dict(fourth, conclusion=conclusion):
+                self.blocked()
+        # A gap means a shard never reported; a fifth is more than the planner may create.
+        self.jobs[10] = jobs + [fourth]
+        self.blocked()
+        self.jobs[10] = jobs + [third, fourth, dict(jobs[0], name="security-backend (5)")]
         self.blocked()
 
     def test_job_evidence_is_bound_and_unique(self):
