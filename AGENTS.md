@@ -90,7 +90,7 @@ use the authorized handoff procedure before taking over.
    Coordinate an authorized handoff before touching another owner's PR, and
    move a ready PR to Draft through the claimed workflow before editing.
    Keep distinct scopes separate and record the reason when creating a new PR.
-   After changes, rerun the required tests and obtain independent review and
+   After changes, run the required tests again and obtain independent review and
    CI on the new head.
 2. **Start from current upstream main.** In the isolated clone, fetch the
    latest upstream `main` and create a dedicated branch from it. Preserve
