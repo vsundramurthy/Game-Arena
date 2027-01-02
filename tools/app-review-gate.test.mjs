@@ -75,10 +75,18 @@ test("approval needs a mergeable, unheld, green head; a send-back does not", () 
 
 test("the same verdict is not posted twice, but a changed or dismissed one may be", () => {
   refused({ reviews: [review("APPROVED")] }, /already gave/);
+  // A moved approval does not reset the verdict given on this head.
+  refused({ verdict: "changes_requested", reviews: [review("CHANGES_REQUESTED"), review("APPROVED", {
+    id: 2, submitted_at: "2027-01-01T11:00:00Z", body: `Driven by x(y). Head: ${OTHER}`,
+  })] }, /already gave/);
   for (const reviews of [
     [review("CHANGES_REQUESTED")], [review("APPROVED", { commit_id: OTHER })],
     [review("APPROVED", { user: { login: "someone" } })],
     [review("APPROVED", { body: `Driven by x(y). Head: ${OTHER}` })], // GitHub moved it to this head.
+    // A change request moved to this head still blocks the merge, so a fresh approval may answer it.
+    [review("APPROVED"), review("CHANGES_REQUESTED", {
+      id: 2, submitted_at: "2027-01-01T11:00:00Z", body: `Driven by x(y). Head: ${OTHER}`,
+    })],
     [review("APPROVED"), review("DISMISSED", { id: 2, submitted_at: "2027-01-01T11:00:00Z" })],
   ]) assert.equal(evaluateAppReviewGate(base({ reviews })).allowed, true);
 });

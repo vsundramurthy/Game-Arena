@@ -123,6 +123,11 @@ def _independent_reviews(conn, binding, reviews):
                 or not isinstance(entry["submitted_at"], str)
                 or entry["state"] not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")):
             raise LifecycleError("Invalid GitHub review evidence.")
+        # Maintainers may merge their own PRs, so an App approval must name who drove it and which head it covers.
+        # Drop any other one before ordering so it cannot clear the App's earlier change request.
+        if (user["login"].casefold() == _MERGE_APP and user["type"] == "Bot" and entry["state"] == "APPROVED"
+                and not (_names_head(entry, binding["head_sha"]) and _independent_driver(conn, binding, entry))):
+            continue
         previous = latest.get(uid)
         if previous is None or (entry["submitted_at"], entry["id"]) > (previous["submitted_at"], previous["id"]):
             latest[uid] = entry
@@ -143,14 +148,10 @@ def _independent_reviews(conn, binding, reviews):
             if not app:
                 continue
             login = app["github_login_lower"]
-        elif login == _MERGE_APP and user["type"] == "Bot":
-            # Dedicated review/merge App (App ID 6481788, installation 199830389):
-            # separate principal from vsundramurthy; never satisfies human approval.
-            # Maintainers may merge their own PRs, so the review must name who drove it and which head it covers.
-            if entry["state"] == "APPROVED" and not (_names_head(entry, binding["head_sha"])
-                                                     and _independent_driver(conn, binding, entry)):
-                continue
-        elif user["type"] != "User" or not _LOGIN.fullmatch(login):
+        # The dedicated review/merge App (App ID 6481788, installation 199830389) is a
+        # separate principal from vsundramurthy; it never satisfies human approval.
+        elif ((login != _MERGE_APP or user["type"] != "Bot")
+                and (user["type"] != "User" or not _LOGIN.fullmatch(login))):
             continue
         if login in excluded or str(uid) in excluded_ids or was_builder(conn, number, login):
             continue

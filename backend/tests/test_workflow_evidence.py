@@ -263,6 +263,28 @@ def test_app_approval_moved_by_github_to_a_newer_head_does_not_count(ready, monk
         assert evidence.observe(PR)["verdict"] == verdict, body
 
 
+def test_app_approval_that_does_not_count_cannot_clear_its_change_request(ready, monkeypatch):
+    binding = review._pr_binding(ready, PR)
+    bot = {"id": 999999, "login": "game-arena-vs-merge-bot[bot]", "type": "Bot"}
+
+    def app(number, state, body):
+        return {**_review(OTHER, state, number=number), "user": bot, "body": body}
+
+    other = "Review by the App, driven by other(grok-bot)."
+    owner = f"Review by the App, driven by {binding['owner_login']}({binding['owner_actor']})."
+    changes = app(1, "CHANGES_REQUESTED", f"{other} Head: {HEAD}")
+    reviews = []
+    monkeypatch.setattr(review, "_fetch_pr_reviews", lambda number: reviews)
+    monkeypatch.setattr(pr_workflow, "was_builder", lambda *args: False)
+    for body in (f"{other} Head: {NEXT}", other, None, f"{owner} Head: {HEAD}"):
+        reviews[:] = [changes, app(2, "APPROVED", body)]
+        assert evidence.observe(PR)["verdict"] == "changes_requested", body
+        reviews.append(_review(REVIEWER, number=3))  # Another reviewer's approval must not hide it.
+        assert evidence.observe(PR)["verdict"] == "changes_requested", body
+        reviews.append(app(4, "APPROVED", f"{other} Head: {HEAD}"))
+        assert evidence.observe(PR)["verdict"] == "approved", body
+
+
 def test_pr_workflow_independent_allows_vs_merge_bot_only_for_non_fixer_driving_agent(review_db):
     live = {
         "pr_number": 999,
