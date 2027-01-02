@@ -11,6 +11,8 @@ import time
 
 from fastapi import HTTPException
 
+from app.agent_capabilities import BUILD, FIX, PREFLIGHT, effective_capability
+
 from app.gateway_inference import ToolDefinition
 from app.gateway_tools import ToolServers, _READS
 
@@ -94,7 +96,7 @@ class ArenaAgent:
 
     async def _presence(self, name, availability="busy"):
         checks = {key: self.workspace.get(key) is True
-                  for key in ("repo_access", "workspace_write", "docker_access")}
+                  for key in PREFLIGHT}
         agent = (await self._rpc(name, actor=self.actor, environment="local",
                                  availability=availability, **checks)).get("agent") or {}
         _require(agent.get("actor") == self.actor and agent.get("environment") == "local"
@@ -104,9 +106,8 @@ class ArenaAgent:
         self.identity.update(registered=True, roles=list(agent.get("effective_capabilities", [])))
 
     def _can_build(self):
-        return (self.identity.get("registered") and self.workspace.get("docker_access") is True
-                and self.workspace.get("repo_access") is True and self.workspace.get("workspace_write") is True
-                and {"build", "test"} <= set(self.identity["roles"]) and self.live_pr
+        return (self.identity.get("registered") and effective_capability(
+                    BUILD, self.workspace, self.identity.get("roles", [])) and self.live_pr
                 and _LEASE <= self.tools.keys())
 
     def definitions(self):
@@ -121,8 +122,9 @@ class ArenaAgent:
             schema = tool.get("inputSchema")
             if not isinstance(schema, dict):
                 continue
-            schema = {**schema, "properties": {k: v for k, v in schema.get("properties", {}).items() if k != "actor"},
-                      "required": [k for k in schema.get("required", []) if k != "actor"]}
+            bound = {"actor", "environment"} if name in ("get_agent_management_policy", "list_distributed_review_candidates", "list_agent_requests") else {"actor"}
+            schema = {**schema, "properties": {k: v for k, v in schema.get("properties", {}).items() if k not in bound},
+                      "required": [k for k in schema.get("required", []) if k not in bound]}
             definitions.append(("arena", not read, ToolDefinition(type="function", function={
                 "name": "arena__"+name, "description": str(tool.get("description", ""))[:1200],
                 "parameters": schema})))
@@ -155,6 +157,8 @@ class ArenaAgent:
                 _require("actor" not in args)
                 if "actor" in self.tools[tool]["inputSchema"].get("properties", {}):
                     args = {**args, "actor": self.actor}
+                if tool in ("get_agent_management_policy", "list_distributed_review_candidates", "list_agent_requests"):
+                    args = {**args, "environment": "local"}
                 read = permitted[name]
                 if not read:
                     value = await self._rpc(tool, **args)
@@ -181,7 +185,7 @@ class ArenaAgent:
 
     def _valid(self, number):
         _require(type(number) is int and self._can_build() and self.claim and self.claim["pr_number"] == number
-                 and (self.claim["job_type"] != "address_ci_failures" or "fix" in self.identity["roles"])
+                 and (self.claim["job_type"] != "address_ci_failures" or FIX in self.identity["roles"])
                  and self._expiry > time.time() and not self._blocked,
                  "An active, unexpired claim without pending actions is required.")
 
@@ -239,7 +243,7 @@ class ArenaAgent:
             kind = _JOBS.get(row.get("state"))
             _require(kind and row.get("pr_number") == number and row.get("head_sha") == pr["head_sha"]
                      and not row.get("lease_expires_at") and row.get("feedback_id")
-                     and (pr["draft"] if kind == "draft_build" else "fix" in self.identity["roles"]),
+                     and (pr["draft"] if kind == "draft_build" else FIX in self.identity["roles"]),
                      "No eligible Draft or Change Requested job on this head.")
             self._branch, self._repository = pr["branch"], pr["repository"]
             self._feedback = row["feedback_id"]
@@ -255,6 +259,10 @@ class ArenaAgent:
 
     async def _verify(self, number, draft):
         self._valid(number)
+        if self.claim["job_type"] == "post_merge_verification":
+            _require(draft is None, "A merged PR cannot authorize branch changes.")
+            self.validation.check(number)
+            return
         pr = await self._live(number)
         _require(pr["head_sha"] == self.claim["head_sha"] and (draft is None or pr["draft"] == draft)
                  and (pr["branch"], pr["repository"]) == (self._branch, self._repository),

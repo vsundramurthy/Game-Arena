@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 
 import pytest
 
@@ -92,6 +93,16 @@ def inbox_db(client):
               ('contrib-bob', 'contrib-bob', 'contributor', 'active', 'test')
             """
         )
+        conn.execute("TRUNCATE agent_work_events, agent_work_requests, agent_work_agents RESTART IDENTITY CASCADE")
+        # Questions are only accepted while a maintainer agent is listening.
+        conn.execute("""
+            INSERT INTO agent_work_agents(github_user_id, login, login_lower, actor, environment, repo_access,
+                workspace_write, docker_access, created_at, last_active_at, preflight_checked_at, checks_messages)
+            VALUES (%s, %s, %s, 'listener', 'local', TRUE, TRUE, TRUE, clock_timestamp(), clock_timestamp(),
+                clock_timestamp(), TRUE)
+            ON CONFLICT (github_user_id, actor, environment) DO UPDATE SET
+                last_active_at = EXCLUDED.last_active_at, checks_messages = TRUE
+        """, ("55001", "vsundramurthy", "vsundramurthy"))
     try:
         yield
     finally:
@@ -351,6 +362,7 @@ def test_expired_lease_reclaim_and_mcp_registration(inbox_db):
         "reply_pr_inbox_thread",
         "ping_pr_inbox_thread",
         "read_pr_inbox",
+        "mark_pr_inbox_read",
         "claim_pr_inbox_thread",
         "resolve_pr_inbox_thread",
         "list_handler_pr_inbox_threads",
@@ -590,6 +602,10 @@ def test_pr_inbox_nudge_recipient_summary_and_historical_badge(inbox_db):
             UPDATE pr_inbox_threads SET lease_expires_at = clock_timestamp() + interval '5 minutes'
             WHERE thread_id = %s
         """, (args["thread_id"],))
+    with pytest.raises(pr_inbox.PrInboxError, match="recipient agent is not live"):
+        pr_inbox.dispatch("ping_pr_inbox_thread", handler_args, identity)
+    with get_connection() as conn:
+        conn.execute("UPDATE agent_work_agents SET actor = 'chatgpt' WHERE actor = 'listener'")
     with pytest.raises(pr_inbox.PrInboxError, match="matching"):
         pr_inbox.dispatch("ping_pr_inbox_thread", {**handler_args, "generation": claimed["generation"] + 1}, identity)
     with pytest.raises(pr_inbox.PrInboxError, match="sender"):
@@ -699,3 +715,101 @@ def test_pr_inbox_nudge_other_identity_and_revoked_requester(inbox_db):
         pr_inbox.dispatch("ping_pr_inbox_thread", ping, alice)
     with get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM pr_inbox_nudges").fetchone()["n"] == 0
+
+
+def _ask_pr(identity, key, **changes):
+    return pr_inbox.dispatch("open_pr_inbox_query", {
+        "pr_number": PR_OWNER_PR, "actor": "chatgpt", "query_type": "pr_status", "subject": "Status?",
+        "message": "Is this waiting for review?", "idempotency_key": key, **changes,
+    }, identity)["thread"]
+
+
+def test_question_is_refused_when_no_other_maintainer_agent_is_listening(inbox_db):
+    vs = _id("vsundramurthy", "55001")
+    first = _ask_pr(vs, "heard")
+    with get_connection() as conn:
+        conn.execute("UPDATE agent_work_agents SET checks_messages = FALSE")
+    with pytest.raises(pr_inbox.PrInboxError, match="Nobody is listening"):
+        _ask_pr(vs, "unheard")
+    assert _ask_pr(vs, "heard")["thread_id"] == first["thread_id"]
+    with get_connection() as conn:
+        # Only the asking agent listens: it cannot answer itself.
+        conn.execute("UPDATE agent_work_agents SET checks_messages = TRUE, actor = 'chatgpt'")
+    with pytest.raises(pr_inbox.PrInboxError, match="Nobody is listening"):
+        _ask_pr(vs, "self")
+    with get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM pr_inbox_threads").fetchone()["n"] == 1
+
+
+def test_waiting_question_and_reply_clear_for_the_right_actor_only(inbox_db):
+    from app.agent_work import waiting_messages
+    vs = _id("vsundramurthy", "55001")
+    tid = _ask_pr(vs, "wait-1")["thread_id"]
+    assert [(m["kind"], m["thread_id"]) for m in waiting_messages(vs, "claude")["messages"]] == [("inbox_question", tid)]
+    assert waiting_messages(vs, "chatgpt")["total"] == 0
+    assert waiting_messages(_id("contrib-alice", "55002"), "claude")["total"] == 0
+
+    pr_inbox.dispatch("reply_pr_inbox_thread", {
+        "pr_number": PR_OWNER_PR, "thread_id": tid, "actor": "claude", "message": "Yes.", "idempotency_key": "r1",
+    }, vs)
+    assert waiting_messages(vs, "claude")["total"] == 0
+    assert [m["kind"] for m in waiting_messages(vs, "chatgpt")["messages"]] == ["inbox_reply"]
+
+    # Reading never clears a reply.
+    thread = pr_inbox.dispatch("read_pr_inbox", {"pr_number": PR_OWNER_PR}, vs)["threads"][0]
+    question, reply = (message["message_id"] for message in thread["messages"])
+    assert waiting_messages(vs, "chatgpt")["total"] == 1
+
+    mark = {"pr_number": PR_OWNER_PR, "thread_id": tid, "message_id": reply, "actor": "chatgpt"}
+    for identity, changes in ((vs, {"actor": "claude"}), (_id("contrib-alice", "55002"), {}),
+                              (vs, {"message_id": question}), (vs, {"message_id": reply + 99}),
+                              (vs, {"pr_number": OTHER_PR})):
+        with pytest.raises(pr_inbox.PrInboxError, match="No reply with this message ID"):
+            pr_inbox.dispatch("mark_pr_inbox_read", {**mark, **changes}, identity)
+        assert waiting_messages(vs, "chatgpt")["total"] == 1
+
+    # A reply that lands after the one that was read stays waiting.
+    pr_inbox.dispatch("reply_pr_inbox_thread", {
+        "pr_number": PR_OWNER_PR, "thread_id": tid, "actor": "claude", "message": "Approved.", "idempotency_key": "r2",
+    }, vs)
+    assert pr_inbox.dispatch("mark_pr_inbox_read", mark, vs)["has_newer_reply"] is True
+    assert waiting_messages(vs, "chatgpt")["total"] == 1
+    latest = pr_inbox.dispatch("read_pr_inbox", {"pr_number": PR_OWNER_PR}, vs)["threads"][0]["messages"][-1]
+    for message_id in (latest["message_id"], reply):  # an older mark never moves the cursor back
+        pr_inbox.dispatch("mark_pr_inbox_read", {**mark, "message_id": message_id}, vs)
+        assert waiting_messages(vs, "chatgpt")["total"] == 0
+    assert pr_inbox.dispatch("list_my_pr_inboxes", {}, vs)["inboxes_with_new_replies"] == 0
+
+
+def test_read_only_access_cannot_mark_a_reply_read(inbox_db):
+    """A feedback:read caller must not change stored state through any inbox tool."""
+    vs = _id("vsundramurthy", "55001")
+    tid = _ask_pr(vs, "scope-1")["thread_id"]
+    pr_inbox.dispatch("reply_pr_inbox_thread", {
+        "pr_number": PR_OWNER_PR, "thread_id": tid, "actor": "claude", "message": "Yes.", "idempotency_key": "s1",
+    }, vs)
+    tools = feedback_mcp.TOOLS_BY_NAME
+    assert "actor" not in tools["read_pr_inbox"]["inputSchema"]["properties"]
+    assert tools["read_pr_inbox"]["annotations"]["readOnlyHint"] is True
+    assert tools["mark_pr_inbox_read"]["annotations"]["readOnlyHint"] is False
+
+    def cursor():
+        with get_connection() as conn:
+            return conn.execute("SELECT requester_last_read_at AS at FROM pr_inbox_threads WHERE thread_id = %s",
+                                (tid,)).fetchone()["at"]
+
+    reader = type(vs)(vs.login, vs.user_id, frozenset((READ,)))
+
+    def call(name, arguments):
+        response = feedback_mcp._dispatch({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
+        }, {}, reader, "https://arena.example")
+        return json.loads(response.body)["result"]
+
+    read = call("read_pr_inbox", {"pr_number": PR_OWNER_PR})
+    assert read["isError"] is False
+    assert call("read_pr_inbox", {"pr_number": PR_OWNER_PR, "actor": "chatgpt"})["isError"] is True
+    message_id = read["structuredContent"]["threads"][0]["messages"][-1]["message_id"]
+    assert call("mark_pr_inbox_read", {"pr_number": PR_OWNER_PR, "thread_id": tid, "message_id": message_id,
+                                       "actor": "chatgpt"})["isError"] is True
+    assert cursor() is None

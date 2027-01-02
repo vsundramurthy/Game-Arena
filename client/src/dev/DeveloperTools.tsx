@@ -20,6 +20,7 @@ const ReloadAcPage = lazy(() => import("./ReloadAcPage").then((module) => ({ def
 const GameManagementPage = lazy(() => import("./GameManagementPage").then((module) => ({ default: module.GameManagementPage })));
 const PrivateContributorsPage = lazy(() => import("./PrivateContributorsPage").then((module) => ({ default: module.PrivateContributorsPage })));
 const ReviewKnowledgeTool = lazy(() => import("./ReviewKnowledgeTool").then((module) => ({ default: module.ReviewKnowledgeTool })));
+const AgentBenchmarksPage = lazy(() => import("./AgentBenchmarksPage").then(module => ({ default: module.AgentBenchmarksPage })));
 const TestSuitesPage = lazy(() => import("./TestSuitesPage").then((module) => ({ default: module.TestSuitesPage })));
 // Feedback #299: minimal bot action catalog panel until the Agent Communication dashboard (PR #296) hosts it.
 
@@ -105,6 +106,7 @@ const TOOLS = [
   { id: "reload", label: "Reload AC", description: "Add AC for testing", Icon: ReloadIcon },
   { id: "economy", label: "AC Economy", description: "Review AC earned and spent", Icon: EconomyIcon },
   { id: "contributors", label: "Private Contributors", description: "Manage contributor and MCP access", Icon: ContributorsIcon },
+  { id: "agent-benchmarks", label: "Agent Benchmarks", description: "Compare model and prompt performance over time", Icon: TestSuitesIcon },
   { id: "test-suites", label: "Test Suites", description: "CI suites, pass rates, timings and tests", Icon: TestSuitesIcon },
   { id: "agent-skillset", label: "Agent Skillset", description: "Agent skill assignments and access readiness", Icon: AgentSkillsetIcon },
   { id: "bot-actions", label: "Bot Actions", description: "Agent Communication: bot action catalog and admin requests", Icon: BotActionsIcon },
@@ -253,6 +255,10 @@ export function DeveloperTools({ apiBase, token, canReloadAc, onOwnBalanceChange
         <AgentSkillsetPage apiBase={apiBase} token={token} onBack={() => setTool(null)} onClose={onClose} />
       </Suspense>
     );
+  }
+
+  if (tool === "agent-benchmarks") {
+    return <Suspense fallback={null}><AgentBenchmarksPage apiBase={apiBase} token={token} onBack={() => setTool(null)} onClose={onClose} /></Suspense>;
   }
 
   if (tool === "test-suites") {
