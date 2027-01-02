@@ -3,16 +3,19 @@
 Serves both the 2026-07-28 stateless protocol and the earlier `initialize` revisions. There are no
 server sessions, so any instance can answer any request. Sign-in lives in app/mcp_oauth.py.
 """
+import asyncio
 import base64
 import json
 import logging
+import os
 import re
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+import psycopg
 from pydantic import ValidationError
 
 from app import agent_management, agent_work, distributed_review, bot_actions, bot_collaboration, ci_queue, lesson_catalog, mcp_oauth, pr_inbox, pr_lifecycle, pr_workflow, review_knowledge
@@ -20,6 +23,7 @@ from app.contributors import is_approved_contributor
 from app.mcp_oauth import READ, WRITE, Identity
 from app.db import get_connection
 from app import feedback_duplicates
+from app import shadow_requests
 from tools.feedback import (
     AUTHOR_BRANCH_MAX,
     AUTHOR_NOTE_MAX,
@@ -392,6 +396,11 @@ TOOLS.extend(
           read_only=item["name"] in agent_work.READ_ONLY_TOOLS)
     for item in agent_work.TOOL_DEFINITIONS
 )
+TOOLS.extend(
+    _tool(name, title, title, _schema(properties, tuple(key for key in properties if key != "head_sha")),
+          WRITE, read_only=name in {"get_shadow_result", "list_my_shadow_requests", "ping_shadow_gateway"})
+    for name, (title, properties) in shadow_requests.TOOLS.items()
+)
 AGENT_MANAGEMENT_TOOL_NAMES = frozenset(item["name"] for item in agent_management.TOOL_DEFINITIONS)
 DISTRIBUTED_REVIEW_TOOL_NAMES = frozenset(item["name"] for item in distributed_review.TOOL_DEFINITIONS)
 MAINTAINER_BOT_TOOLS = MAINTAINER_BOT_TOOLS | DISTRIBUTED_REVIEW_TOOL_NAMES
@@ -677,6 +686,12 @@ def _call_tool(name: str, arguments: dict, identity: Identity) -> object:
         try:
             return jsonable_encoder(agent_work.dispatch(name, arguments, identity))
         except agent_work.AgentWorkError as error:
+            raise ToolError(str(error)) from error
+    if name in shadow_requests.TOOLS:
+        _validate_tool_arguments(arguments, schema)
+        try:
+            return jsonable_encoder(shadow_requests.dispatch(name, arguments, identity))
+        except shadow_requests.ShadowRequestError as error:
             raise ToolError(str(error)) from error
     if name in AGENT_MANAGEMENT_TOOL_NAMES:
         try:
@@ -1008,6 +1023,49 @@ async def mcp_post(request: Request) -> Response:
 @router.get("/mcp")
 def mcp_get() -> Response:
     return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+
+@router.get("/mcp/shadow-events")
+async def shadow_events(request: Request) -> Response:
+    origin = await run_in_threadpool(mcp_oauth.public_origin, request)
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    identity = (await run_in_threadpool(mcp_oauth.verify_access_token, token.strip(), origin)
+                if scheme.lower() == "bearer" and token else None)
+    if identity is None:
+        return Response(status_code=401, headers={**NO_STORE, "WWW-Authenticate": _challenge(origin)})
+    try:
+        await run_in_threadpool(shadow_requests.worker_identity, identity)
+    except shadow_requests.ShadowRequestError:
+        return Response(status_code=403, headers=NO_STORE)
+    # LISTEN requires a direct connection. Ordinary MCP traffic can keep using
+    # the transaction pooler. Streams are bounded and reconnect after EOF.
+    dsn = os.getenv("DATABASE_URL_UNPOOLED")
+    if not dsn:
+        return Response(status_code=503, headers=NO_STORE)
+    try:
+        connection = await psycopg.AsyncConnection.connect(dsn, autocommit=True, connect_timeout=4)
+    except psycopg.Error:
+        return Response(status_code=503, headers=NO_STORE)
+
+    async def events():
+        async with connection:
+            try:
+                await connection.execute("LISTEN arena_shadow_requests")
+                # Subscribe before checking the durable queue to avoid a gap.
+                yield ": ready\n\n"
+                if await run_in_threadpool(shadow_requests.pending, identity):
+                    yield "event: shadow-ready\ndata: {}\n\n"
+                    return
+                async with asyncio.timeout(20):
+                    async for _ in connection.notifies():
+                        if await run_in_threadpool(shadow_requests.pending, identity):
+                            yield "event: shadow-ready\ndata: {}\n\n"
+                            return
+            except (TimeoutError, psycopg.Error, shadow_requests.ShadowRequestError):
+                return
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={**NO_STORE, "X-Accel-Buffering": "no"})
 
 
 @router.delete("/mcp")
