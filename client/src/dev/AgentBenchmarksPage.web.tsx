@@ -76,9 +76,9 @@ export function AgentBenchmarksPage({ apiBase, token, onBack, onClose }: AgentBe
 
   return <Modal visible transparent animationType="fade" onRequestClose={onBack}><div className="devfb bench-page" role="dialog" aria-modal="true" aria-label="Agent Benchmarks">
     <header className="devfb-bar"><div className="devfb-heading">
-      <button className="devfb-btn" onClick={onBack}>← Developer</button>
+      <button type="button" className="devfb-btn devfb-back" aria-label="Back to Developer tools" onClick={onBack}><span aria-hidden="true">←</span><em>Developer</em></button>
       <h1>Agent Benchmarks</h1>
-      <button className="devfb-btn" onClick={onClose}>Close</button>
+      <button type="button" className="devfb-btn" aria-label="Close Agent Benchmarks" onClick={onClose}><span aria-hidden="true">×</span><em>Close</em></button>
     </div></header>
     <main className="bench-content">
       <p>Compare completed benchmark runs by stage, model revision and prompt version.</p>
