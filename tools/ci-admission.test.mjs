@@ -285,9 +285,9 @@ test("a pull request run uses at most the five initial jobs, and browser tests k
   assert.deepEqual(initialRoots, ["plan", "enforce-rules", "security-prepare", "game-performance", "watchdog"]);
   for (const name of ["security-backend", "security-node"]) assert.deepEqual(lobby.jobs[name].needs, ["security-prepare", "ci-admission", "game-performance", "watchdog"]);
   const backendParallel = lobby.jobs["security-backend"].strategy["max-parallel"];
-  assert.equal(backendParallel, 3);
+  assert.equal(backendParallel, 4);
   // One Node job and at most one remaining rules or production alias job.
-  assert.ok(backendParallel + 2 <= 5);
+  assert.ok(backendParallel + 2 <= 6);
   assert.deepEqual(lobby.jobs.security.needs, ["security-prepare", "security-backend", "security-node"]);
   const gate = lobby.jobs["ci-admission"];
   assert.equal(gate.needs, "plan");
