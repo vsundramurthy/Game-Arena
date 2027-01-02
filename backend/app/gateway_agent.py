@@ -104,7 +104,7 @@ class AgentRuntime:
         expected = [k for k in profile.tool_ids if not scheduled or k == "arena"]
         if sorted(expected) != sorted(ids) or (ref.unattended_writes and not scheduled):
             raise HTTPException(422, "Use the saved profile tools and confirm unattended changes per schedule.")
-        return AgentConfig(**profile.model_dump(exclude={"revision", "tool_ids"}),
+        return AgentConfig(**profile.model_dump(exclude={"revision", "tool_ids", "model"}),
                            unattended_writes=ref.unattended_writes)
 
     def install(self, app, browser_request, read_body, model_list):
@@ -127,6 +127,15 @@ class AgentRuntime:
                 return self.store.edit_profile(ref.actor, ref.revision)
             profile = parse(AgentProfile, data)
             self.validate_tools(profile)
+            if profile.model:
+                existing = next((p for p in self.store.profiles() if p["actor"] == profile.actor), {})
+                if profile.model != existing.get("model"):
+                    try:
+                        available = await model_list([profile.model])
+                    except (GatewayAuthError, GatewayInferenceError):
+                        available = []
+                    if profile.model not in available:
+                        raise HTTPException(422, "Choose an available model for this profile.")
             return self.store.edit_profile(profile.actor, profile.revision, profile)
 
         install_sandbox(app, self, read)
@@ -178,6 +187,10 @@ class AgentRuntime:
 
     async def stream(self, body, ids, prepare, config, scheduled=False):
         cfg = self.resolve(config, ids, scheduled)
+        if isinstance(config, dict) and "profile_revision" in config:
+            profile = self.store.profile(cfg.actor, config["profile_revision"])
+            if not scheduled and profile.model and profile.model != body.model:
+                raise HTTPException(409, "Use the model saved in this agent profile.")
         if body.tools or any(m.role not in {"user", "assistant"} or m.tool_calls for m in body.messages):
             raise HTTPException(422, "Use plain chat messages with agent mode.")
         if "arena" in cfg.permissions and "arena" not in ids:

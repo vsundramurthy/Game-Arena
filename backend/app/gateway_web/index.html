@@ -115,6 +115,10 @@
               <div class="stack">
                 <label>Profile name<input type="text" id="actor" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32"></label>
                 <small>The profile name is your actor. Use lowercase letters, digits and single hyphens.</small>
+                <label>Agent model
+                  <select id="profile-model"><option value="">Select a model</option></select>
+                </label>
+                <small>Saved with this profile and selected automatically when the agent starts.</small>
                 <div class="row">
                   <button id="verify-agent" class="quiet" type="button">Verify identity</button>
                   <button id="setup-agent" class="quiet" type="button">Set up workspace</button>
@@ -131,7 +135,7 @@
                 <small>Read allows inspection. Ask requires confirmation for changes. Auto allows changes without asking, including enabled Game Arena writes. Publishing and merging always ask.</small>
                 <label>Token budget per run<input id="budget" type="number" min="1000" max="1000000" value="20000" required></label>
                 <small>Checked between steps. A response may exceed the remaining budget.</small>
-                <small id="profile-note" hidden>Changing or deleting this profile stops its existing schedules. Recreate them to use the new settings.</small>
+                <small id="profile-note" hidden>Model changes preserve scheduled models. Changing permissions or deleting this profile stops its schedules.</small>
                 <div class="row">
                   <button type="button" id="profile-save">Save profile</button>
                   <button type="button" class="quiet" id="profile-delete" hidden>Delete</button>
