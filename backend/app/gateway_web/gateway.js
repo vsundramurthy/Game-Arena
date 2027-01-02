@@ -37,6 +37,7 @@ const permissions = new Map();
 const profilePicker = byId("profile-picker");
 const promptProfile = byId("prompt-profile");
 const profileEditor = byId("profile-editor");
+const profileModel = byId("profile-model");
 const profileStatus = byId("profile-status");
 const lastProfileKey = "game-arena.router.agent-profile";
 let profile = null;
@@ -108,7 +109,7 @@ function refreshControls() {
   disconnect.hidden = !connected;
   disconnect.disabled = busy;
   createKey.disabled = !ready || busy || !session.models.some(m => m.id === model.value);
-  model.disabled = !session || busy || !online.length;
+  model.disabled = !session || busy || !online.length || Boolean(agentMode.checked && profile?.model);
   prompt.disabled = !ready || busy;
   send.disabled = !ready || busy;
   schedule.disabled = busy;
@@ -169,8 +170,34 @@ function models() {
     model.prepend(new Option("Select a model", ""));
     model.value = "";
   }
+  updateProfileModels();
+  if (agentMode.checked && profile?.model) applyProfileModel();
   if (current !== model.value) model.onchange();
   else refreshControls();
+}
+
+function updateProfileModels(selected = profileModel.value) {
+  const options = [...model.options].filter(o => o.value).map(o => new Option(o.text, o.value));
+  if (selected && !options.some(o => o.value === selected)) {
+    options.push(new Option(selected + " · Unavailable", selected));
+  }
+  profileModel.replaceChildren(new Option("Select a model", ""), ...options);
+  profileModel.value = selected || "";
+}
+
+function applyProfileModel() {
+  if (!profile?.model) return;
+  const available = [...model.options].some(o => o.value === profile.model && !o.text.endsWith(" · Unavailable"));
+  if (!available) {
+    if (![...model.options].some(o => !o.value)) model.prepend(new Option("Model unavailable", ""));
+    model.value = "";
+    byId("agent-status").textContent = "Saved model unavailable. Reconnect its provider or edit the profile.";
+    return;
+  }
+  if (model.value !== profile.model) {
+    model.value = profile.model;
+    model.onchange();
+  }
 }
 model.onchange = () => {
   queueMicrotask(registerSelected);
@@ -1060,12 +1087,16 @@ function configureAgent() {
 }
 
 agentMode.onchange = () => {
+  if (agentMode.checked && !profile) updateProfileModels(model.value);
+  if (agentMode.checked) applyProfileModel();
   refreshControls();
   if (agentMode.checked && !profile) configureAgent();
   registerSelected();
 };
 byId("sidebar-agent").onchange = event => {
   agentMode.checked = event.target.checked;
+  if (agentMode.checked && !profile) updateProfileModels(model.value);
+  if (agentMode.checked) applyProfileModel();
   refreshControls();
   registerSelected();
 };
@@ -1131,6 +1162,8 @@ function selectProfile(name) {
   byId("profile-save").disabled = Boolean(profile);
   byId("profile-delete").hidden = byId("profile-note").hidden = !profile;
   byId("budget").value = profile?.budget ?? 20000;
+  updateProfileModels(profile?.model || router.registered_models?.[profile?.actor] || model.value);
+  if (agentMode.checked) applyProfileModel();
   localSelection = new Set(profile?.local_tools || []);
   customSelection = new Set(profile?.tool_ids.filter(id => id !== "arena") || []);
   for (const [id,{check,mode}] of permissions) {
@@ -1207,7 +1240,8 @@ function profileData() {
   }
   const tool_ids = [...customSelection];
   if (selected.arena) tool_ids.unshift("arena");
-  return {actor,permissions:selected,budget:budget.valueAsNumber,tool_ids,
+  if (!profileModel.value) throw new Error("Choose an agent model.");
+  return {actor,model:profileModel.value,permissions:selected,budget:budget.valueAsNumber,tool_ids,
     local_tools:tools.map(t => t.name),revision:profile?.revision || 0};
 }
 

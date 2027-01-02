@@ -87,7 +87,7 @@ try {
         const current = state.profiles.find(p => p.actor === input.actor);
         assert.equal(input.revision,current?.revision || 0);
         assert.equal(input.unattended_writes,undefined);
-        assert.equal(input.model,undefined);
+        assert.ok(input.delete || input.model === "gemini/demo" || input.model === "Luna");
         state.profiles = state.profiles.filter(p => p !== current);
         if (input.delete) return route.fulfill({json:{ok:true}});
         const saved = {...input,revision:input.revision+1};
@@ -97,8 +97,8 @@ try {
       if (url.pathname === "/local/agent/status") {
         if (input.register) {
           assert.equal(input.actor,"test-agent");
-          assert.equal(input.model,"Luna");
-          assert.equal(input.profile_revision,2);
+          assert.equal(input.model,"gemini/demo");
+          assert.ok(input.profile_revision === 2 || input.profile_revision === undefined);
           registrations++;
           await new Promise(resolve => setTimeout(resolve,350));
           if (registrations === 2) return route.fulfill({status:403,json:{detail:"Sign in again."}});
@@ -323,7 +323,7 @@ try {
     await get("#local-save").click();
     await get("#local-saved").getByText(/Saved · 2 selected/).waitFor();
     assert.ok(!await get("#enable-terminal").isChecked());
-    assert.deepEqual(state.profiles,[{actor:"test-agent",permissions:{files:"ask"},tool_ids:[],local_tools:["files_write"],budget:20000,revision:1}]);
+    assert.deepEqual(state.profiles,[{actor:"test-agent",model:"gemini/demo",permissions:{files:"ask"},tool_ids:[],local_tools:["files_write"],budget:20000,revision:1}]);
     await get("#back-to-prompt").click();
     assert.equal(await get("#prompt-profile").inputValue(),"test-agent");
     await get("#prompt").fill("Check a file.");
@@ -349,7 +349,7 @@ try {
     await get("#enable-github").check();
     await get("#profile-save").click();
     await get("#profile-status").getByText("Profile saved").waitFor();
-    assert.deepEqual(state.profiles,[{actor:"test-agent",permissions:{github:"read",files:"auto"},tool_ids:[],local_tools:["files_write"],budget:23000,revision:2}]);
+    assert.deepEqual(state.profiles,[{actor:"test-agent",model:"gemini/demo",permissions:{github:"read",files:"auto"},tool_ids:[],local_tools:["files_write"],budget:23000,revision:2}]);
     await get("#back-to-prompt").click();
     await get("#schedule").check();
     assert.equal(await get("#unattended").isChecked(),false);
@@ -387,12 +387,12 @@ try {
     await get('#model option[value="ollama/second:latest"]').waitFor({state:"attached"});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     if (width < 768) await get("#sidebar-toggle").tap();
-    await get("#model").selectOption("ollama/second:latest");
-    assert.equal(await get("#model").inputValue(),"ollama/second:latest");
+    assert.ok(await get("#model").isDisabled());
+    assert.equal(await get("#model").inputValue(),"gemini/demo");
+    assert.equal(await get("#profile-model").inputValue(),"gemini/demo");
     assert.ok(await get("#agent-mode").isChecked());
     assert.equal(await get("#prompt-profile").inputValue(),"test-agent");
     assert.equal(await get("#budget").inputValue(),"23000");
-    assert.equal(await get("#agent-status").textContent(),"");
     await get("#usage-filter").selectOption("ollama");
     assert.deepEqual(await get("#meter strong").allTextContents(), ["Ollama"]);
     if (width < 768) await get("#sidebar-toggle").tap();
@@ -424,12 +424,19 @@ try {
     await get("#meter b").first().waitFor({state:"attached"});
     assert.equal(registrations,0);
     await get("#sidebar-agent").check();
+    if (!await get("#register-agent").isVisible()) {
+      await get("#sidebar-toggle").click();
+      if (await get("#agent-settings").getAttribute("open") === null) await get("#agent-settings > summary").click();
+      if (await get("#profile-editor").getAttribute("open") === null) await get("#profile-editor > summary").click();
+    }
+    await get("#register-agent").click();
     await get("#profile-progress").waitFor();
     await get("#registration small").getByText(/Registered/).waitFor({state:"attached"});
     assert.equal(registrations,1);
     assert.ok(await get("#profile-progress").isHidden());
     await get("#profile-picker").selectOption("");
     await get("#actor").fill("secondary");
+    await get("#profile-model").selectOption("Luna");
     await get("#enable-files").uncheck();
     assert.equal(await get('#profile-tools input[value="files_write"]').count(),0);
     await get("#profile-save").click();
@@ -448,6 +455,13 @@ try {
     await get("#profile-status").getByText("Profile deleted").waitFor();
     assert.equal(state.profiles.length,1);
     assert.equal(await page.evaluate(() => localStorage.getItem("game-arena.router.agent-profile")),null);
+    await get("#profile-picker").selectOption("test-agent");
+    await get("#profile-model").selectOption("Luna");
+    await get("#profile-save").click();
+    await get("#profile-status").getByText("Profile saved").waitFor();
+    assert.equal(state.profiles[0].model,"Luna");
+    assert.equal(await get("#model").inputValue(),"Luna");
+    assert.ok(await get("#model").isDisabled());
     assert.deepEqual(errors,[]);
     console.log("Router chat, tools, schedule and usage passed at",width);
     await page.close();

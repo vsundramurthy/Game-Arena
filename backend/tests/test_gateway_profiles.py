@@ -177,3 +177,35 @@ def test_reregister_only_matching_saved_identity(tmp_path, monkeypatch):
         assert calls == [True, True]
         store.edit_profile("solver", saved["revision"])
         assert store.registered_models() == {}
+
+
+def test_model_only_edit_keeps_schedule_pinned(tmp_path):
+    from app.gateway_store import AgentProfile, RouterStore
+    store = RouterStore(tmp_path / "profiles.sqlite3")
+    profile = AgentProfile(**dict(BASE, model="custom/one"))
+    first = store.edit_profile("solver", 0, profile)
+    job = store.schedule(dict(prompt="Check", model="custom/one", frequency="daily", at=8,
+                              agent={"actor": "solver", "profile_revision": first["revision"]}))
+    updated = AgentProfile(**dict(first, model="custom/two"))
+    saved = store.edit_profile("solver", first["revision"], updated)
+    schedule = store.schedules()[0]
+    assert schedule["id"] == job["id"]
+    assert schedule["model"] == "custom/one"
+    assert schedule["agent"]["profile_revision"] == saved["revision"]
+    assert store.profile("solver", saved["revision"]).model == "custom/two"
+
+
+def test_profile_model_must_be_available_and_match_interactive_runs(tmp_path):
+    path = tmp_path / "test.json"
+    providers = Providers(path.with_suffix(".providers.json"))
+    providers.save(dict(id="custom", model="one", base_url="http://localhost:1111/v1"))
+    with TestClient(create_gateway(8765, path), base_url=ORIGIN) as c:
+        h = headers(c)
+        c.post("/local/mcp/config", headers=h, json={"enabled": True, "selected": ["files_read"]}).raise_for_status()
+        profile = dict(BASE, model="custom/one", permissions={"files": "read"}, local_tools=["files_read"])
+        assert c.post(PATH, json=dict(profile, model="custom/missing"), headers=h).status_code == 422
+        saved = c.post(PATH, json=profile, headers=h).raise_for_status().json()
+        response = c.post("/local/chat", headers=h, json={
+            "model": "custom/other", "messages": [{"role": "user", "content": "hello"}],
+            "agent": {"actor": "solver", "profile_revision": saved["revision"]}})
+        assert response.status_code == 409

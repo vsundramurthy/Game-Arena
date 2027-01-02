@@ -234,7 +234,7 @@ def create_gateway(port: int, state_path: Path, routes: dict[str, str] | None = 
             try:
                 ids = list(await available(await auth.access_token()))
             except (GatewayAuthError, GatewayInferenceError):
-                if allowed is None or not profiles.keys().intersection(allowed):
+                if allowed is None or not set(profiles).intersection(allowed):
                     raise
         if allowed is None:
             return [m for m in ids if m not in profiles]
