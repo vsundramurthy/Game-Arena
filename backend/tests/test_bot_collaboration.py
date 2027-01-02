@@ -58,6 +58,14 @@ def mailbox(client, github, monkeypatch):
     with db.get_connection() as connection:
         connection.execute("TRUNCATE bot_collaboration_requests RESTART IDENTITY")
         connection.execute("TRUNCATE bot_collaboration_github_attempts")
+        connection.execute("""
+            INSERT INTO agent_work_agents(github_user_id, login, login_lower, actor, environment, repo_access,
+                workspace_write, docker_access, created_at, last_active_at, preflight_checked_at, checks_messages)
+            VALUES (%s, %s, %s, 'listener', 'local', TRUE, TRUE, TRUE, clock_timestamp(), clock_timestamp(),
+                clock_timestamp(), TRUE)
+            ON CONFLICT (github_user_id, actor, environment) DO UPDATE SET
+                last_active_at = EXCLUDED.last_active_at, checks_messages = TRUE
+        """, (str(MAINTAINER_ID), MAINTAINER, MAINTAINER))
 
     def token(login, user_id, **overrides):
         github["id"] = user_id
@@ -84,6 +92,21 @@ def rejected(client, token, name, **arguments):
     assert result["isError"] is True, result
     assert "structuredContent" not in result
     return result
+
+
+def assert_review_not_independent(client, token, **arguments):
+    result = call(client, token, "claim_pr_job", **arguments)
+    assert result["isError"] is True, result
+    assert result["structuredContent"] == {
+        "error_code": "REVIEW_NOT_INDEPENDENT",
+        "message": "An independent maintainer is required.",
+        "next_action": "Ask an independent maintainer to review this head.",
+    }
+    assert result["content"] == [{
+        "type": "text",
+        "text": "REVIEW_NOT_INDEPENDENT: An independent maintainer is required. "
+                "Ask an independent maintainer to review this head.",
+    }]
 
 
 def ask_arguments(**overrides):
@@ -709,8 +732,8 @@ def test_dynamic_owner_permission_matrix_and_exclusive_claims(client, mailbox, g
                   invocation_id="shared-review-proof",
                   eligible_at=(datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat())
     # Neither the report fixer nor an ordinary contributor can review.
-    rejected(client, contributor, "claim_pr_job", **review)
-    rejected(client, candidate, "claim_pr_job", **review)
+    assert_review_not_independent(client, contributor, **review)
+    assert_review_not_independent(client, candidate, **review)
     rejected(client, candidate, "ci_queue_heartbeat", bot_slug="queue-b",
              accepting_tasks=True, is_queue_owner=True)
     rejected(client, candidate, "list_maintainer_inbox", owner_login=MAINTAINER)
@@ -737,7 +760,7 @@ def test_dynamic_owner_permission_matrix_and_exclusive_claims(client, mailbox, g
         impostor = mailbox["token"](OTHER, 999)
         assert ok(client, impostor, "who_am_i")["maintainer_authorized"] is False
         assert not privileged & list_names(client, impostor)
-        rejected(client, impostor, "claim_pr_job", **review)
+        assert_review_not_independent(client, impostor, **review)
 
         # Different Owners cannot share or take over an active review proof.
         claim_result = ok(client, candidate, "claim_pr_job", **review)
@@ -795,7 +818,7 @@ def test_dynamic_owner_permission_matrix_and_exclusive_claims(client, mailbox, g
         assert not privileged & list_names(client, candidate)
         rejected(client, candidate, "list_maintainer_inbox")
         rejected(client, candidate, "publish_ci_queue_observation", bot_slug="queue-b", entries=[])
-        rejected(client, candidate, "claim_pr_job", **{**review, "pr_number":8892})
+        assert_review_not_independent(client, candidate, **{**review, "pr_number":8892})
         rejected(client, candidate, "renew_pr_claim", **pending_proof)
         rejected(client, candidate, "complete_pr_job", **pending_proof, outcome="changes_requested")
         with db.get_connection() as connection:
@@ -807,3 +830,25 @@ def test_dynamic_owner_permission_matrix_and_exclusive_claims(client, mailbox, g
             connection.execute("UPDATE approved_contributors SET role=%s,status=%s,mcp_github_user_id=%s WHERE github_login_lower=%s",
                                (previous["role"],previous["status"],previous["mcp_github_user_id"],OTHER))
             connection.execute("TRUNCATE bot_heartbeats")
+
+
+def test_waiting_messages_show_unanswered_questions_until_they_expire(client, mailbox):
+    submit(client, mailbox)
+    beat = dict(actor="listener", environment="local")
+
+    def waiting():
+        result = ok(client, mailbox["maintainer"], "agent_heartbeat", **beat)["waiting_messages"]["messages"]
+        return [m for m in result if m["kind"] == "maintainer_question"]
+
+    assert [m["pr_number"] for m in waiting()] == [PR]
+    with db.get_connection() as connection:
+        connection.execute("UPDATE bot_collaboration_requests SET created_at = clock_timestamp() - INTERVAL '8 days'")
+    assert waiting() == []
+
+
+def test_question_is_refused_when_no_maintainer_agent_is_listening(client, mailbox):
+    with db.get_connection() as connection:
+        connection.execute("UPDATE agent_work_agents SET checks_messages = FALSE")
+    result = rejected(client, mailbox["contributor"], "ask_maintainer", **ask_arguments())
+    assert "Nobody is listening" in result["content"][0]["text"]
+    assert mailbox["lookups"] == []

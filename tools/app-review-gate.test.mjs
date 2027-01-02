@@ -20,7 +20,8 @@ const pull = (extra = {}) => ({
   body: `Feedback: \`#1\`\nLifecycle-Owner: vsundramurthy (chatgpt)\nRules: ${HEAD}\n`, ...extra,
 });
 const review = (state, extra = {}) => ({
-  id: 1, state, commit_id: HEAD, submitted_at: "2027-01-01T10:00:00Z", user: { login: MERGE_APP_LOGIN }, ...extra,
+  id: 1, state, commit_id: HEAD, submitted_at: "2027-01-01T10:00:00Z", user: { login: MERGE_APP_LOGIN },
+  body: `Review by ${MERGE_APP_LOGIN}, driven by vsundramurthy(claude). Head: ${HEAD}\n\nRead it.`, ...extra,
 });
 const base = (extra = {}) => ({
   pr: pull(), headSha: HEAD, verdict: "approved", body: "Read the full diff.", checkRuns: green(),
@@ -74,9 +75,18 @@ test("approval needs a mergeable, unheld, green head; a send-back does not", () 
 
 test("the same verdict is not posted twice, but a changed or dismissed one may be", () => {
   refused({ reviews: [review("APPROVED")] }, /already gave/);
+  // A moved approval does not reset the verdict given on this head.
+  refused({ verdict: "changes_requested", reviews: [review("CHANGES_REQUESTED"), review("APPROVED", {
+    id: 2, submitted_at: "2027-01-01T11:00:00Z", body: `Driven by x(y). Head: ${OTHER}`,
+  })] }, /already gave/);
   for (const reviews of [
     [review("CHANGES_REQUESTED")], [review("APPROVED", { commit_id: OTHER })],
     [review("APPROVED", { user: { login: "someone" } })],
+    [review("APPROVED", { body: `Driven by x(y). Head: ${OTHER}` })], // GitHub moved it to this head.
+    // A change request moved to this head still blocks the merge, so a fresh approval may answer it.
+    [review("APPROVED"), review("CHANGES_REQUESTED", {
+      id: 2, submitted_at: "2027-01-01T11:00:00Z", body: `Driven by x(y). Head: ${OTHER}`,
+    })],
     [review("APPROVED"), review("DISMISSED", { id: 2, submitted_at: "2027-01-01T11:00:00Z" })],
   ]) assert.equal(evaluateAppReviewGate(base({ reviews })).allowed, true);
 });

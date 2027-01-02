@@ -85,6 +85,9 @@ def initialize_feature_schemas() -> None:
     from app.distributed_review import init_distributed_review
 
     init_agent_management()
+    from app.shadow_requests import init_shadow_requests
+
+    init_shadow_requests()
     init_distributed_review()
     from app.bot_actions import init_bot_actions
 
@@ -98,6 +101,9 @@ def initialize_feature_schemas() -> None:
     from app.ci_queue import init_ci_queue
 
     init_ci_queue()
+    from app.dev_agent_benchmarks import init_agent_benchmarks
+
+    init_agent_benchmarks()
 
     # Build the lookup indexes after their tables exist and outside the core transaction.
     from app.user_lookup_indexes import ensure_user_lookup_indexes
