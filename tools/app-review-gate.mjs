@@ -15,7 +15,7 @@ import { isMergeAppDrivingAgentIndependent, MERGE_APP_LOGIN, MERGE_APP_OWNER_LOG
 
 // Keep in step with "Dedicated review and merge GitHub App" in AGENTS.md.
 export const APP_REVIEW_DRIVERS = {
-  vsundramurthy: ["grok-bot", "chatgpt", "claude"],
+  vsundramurthy: ["grok-bot", "chatgpt", "claude", "ryan"],
   jayeshvenkat: ["grok-bot"],
 };
 export const EVENTS = { approved: "APPROVE", changes_requested: "REQUEST_CHANGES" };
