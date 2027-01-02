@@ -45,7 +45,7 @@ function appApproval(overrides = {}) {
     commit_id: HEAD,
     submitted_at: "2026-12-31T12:01:00Z",
     user: { login: MERGE_APP_LOGIN, type: "Bot" },
-    body: `Review by ${MERGE_APP_LOGIN}, driven by vsundramurthy(grok-bot).`,
+    body: `Review by ${MERGE_APP_LOGIN}, driven by vsundramurthy(grok-bot). Head: ${HEAD}`,
     ...overrides,
   };
 }
@@ -77,7 +77,7 @@ test("allows merge when all gates pass with independent game-arena-vs-merge-bot[
 });
 
 const drivenBy = (actor, overrides = {}) =>
-  appApproval({ body: `Review by ${MERGE_APP_LOGIN}, driven by vsundramurthy(${actor}).`, ...overrides });
+  appApproval({ body: `Review by ${MERGE_APP_LOGIN}, driven by vsundramurthy(${actor}). Head: ${HEAD}`, ...overrides });
 
 const ownMerge = (overrides = {}) => evaluateAppMergeGate({
   pr: basePr(),
@@ -116,6 +116,27 @@ test("an App review driven by the PR owner, fixer or builder, or naming no drive
   assert.equal(human.allowed, true, human.reasons.join("; "));
   const changes = ownMerge({ reviews: [drivenBy("chatgpt", { state: "CHANGES_REQUESTED" }), humanApproval()] });
   assert.equal(changes.verdict, "changes");
+});
+
+test("an App approval that GitHub moved to a newer head does not count", () => {
+  const by = `Review by ${MERGE_APP_LOGIN}, driven by vsundramurthy(grok-bot).`;
+  const approve = (body, extra = {}) => appApproval({ body, ...extra });
+  for (const body of [
+    `${by} Head: ${OTHER_HEAD}\n\nApproved.`,
+    `${by} Head: ${OTHER_HEAD}\n\nHead: ${HEAD}`,
+    `${by}\n\nHead: ${HEAD}`,
+    `${by} Head: ${HEAD.slice(0, 8)}`,
+    by,
+  ]) {
+    const res = ownMerge({ reviews: [approve(body)] });
+    assert.equal(res.allowed, false, body);
+    assert.match(res.reasons.join(" "), /No approved independent review/);
+  }
+  const fresh = approve(`${by} Head: ${HEAD}\n\nApproved.`, { id: 3, submitted_at: "2026-12-31T13:00:00Z" });
+  assert.equal(ownMerge({ reviews: [approve(`${by} Head: ${OTHER_HEAD}`), fresh] }).allowed, true);
+  // A moved approval cannot clear a change request either.
+  const changes = approve(by, { state: "CHANGES_REQUESTED", submitted_at: "2026-12-31T11:00:00Z" });
+  assert.equal(ownMerge({ reviews: [changes, approve(`${by} Head: ${OTHER_HEAD}`)] }).verdict, "changes");
 });
 
 test("blocks on head mismatch, draft, conflict, hold label, or failed CI", () => {
