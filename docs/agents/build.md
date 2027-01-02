@@ -65,7 +65,7 @@ choose their own actor names freely.
 
 - Opens a Feedback item before any work, with `reporter_actor` set, and
   marks it `in_progress` with `fixer_actor`. Uses one branch and one pull
-  request per item. The pull request title ends with `(#id)`, and the body
+  request per item. The pull request title ends with `(Feedback #id)`, and the body
   starts with the three header lines described in
   [ownership.md](ownership.md#the-lifecycle-owner-line).
 - **PR authoring.** Build Agents never edit or author protected-file PRs.
@@ -76,6 +76,10 @@ choose their own actor names freely.
   human maintainer must approve the current head, and the authoritative
   review and merge gates still apply. Build Agents open ordinary PRs under
   their authenticated GitHub login, never as the App.
+- Registers the current worker and checks the effective **Build & Test**
+  role (`build`) before claiming or renewing `draft_build`. Follow the
+  [draft claim requirements](../pr-lifecycle-claims.md#draft-claim-requirements)
+  for preflight and presence. Fix retains its own claim.
 - Opens every pull request as a draft. Keeps it a draft while the work is
   unfinished. Once the work is finished, tested locally and pushed, marks it
   ready for review under `draft_build` without waiting for CI.

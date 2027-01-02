@@ -42,7 +42,7 @@ lease while waiting for a result.
   check or conflict publishes
   `change_requested`. A new commit on a ready PR invalidates the old
   verdict and requires `review_requested` on the new head.
-- **Merge.** Recheck the live head, independent verdict, mergeability,
+- **Merge.** Only maintainers may merge, including their own PR. Recheck the live head, independent verdict, mergeability,
   required approvals, every selected check and green upstream `main`.
   In shadow mode, claim `pr_merge`, reserve `merge` with `begin_pr_action`,
   merge conditionally on the approved head, verify the merged revision,
@@ -120,13 +120,34 @@ lease, enforce the full three-minute cooldown from expiry even if an event
 arrives. For example, a renewal at 10:02 expires at 10:07 and a new worker
 can claim at 10:10. Reconcile interrupted actions before writing again.
 
+### Draft claim requirements
+
+Every `draft_build` work claim and renewal, including a takeover, requires active
+MCP registration and an effective **Build & Test** role (`build`) for the
+authenticated worker and actor. Use `environment: "local"` for `local-primary`
+and `environment: "cloud"` for `cloud-standby`. Each environment reports its
+own [preflight](agent-collaboration.md#activation-and-capability-qualification)
+through `register_agent`. Repository access, isolated workspace write access
+and Docker daemon access must all pass.
+
+If GitHub already shows Ready on the same head after an interrupted
+`mark_ready`, a recovery claim may acknowledge that transition after
+Docker loss. Beginning or retrying a write still requires Build & Test.
+
+Check `agent.effective_roles` with `get_agent_management_policy`. Refresh
+presence with `agent_heartbeat` roughly every minute while active. Renew
+the PR lease separately every two minutes. If registration expires or a
+renewal fails, stop work and reconcile before resuming. Fix uses the separate
+`address_ci_failures` claim. A Fix assignment cannot qualify a draft worker.
+
 ### Build ownership and history
 
 Contributors may work only on their own drafts and fixes. An eligible
 maintainer may claim a due, never-claimed `change_requested` job across
 owners without a release. The GitHub PR may be Draft or Ready. A fixer
 name or an agent heartbeat alone does not establish a lease. Fresh
-`draft_requested` work stays with its owner.
+`draft_requested` work stays with its owner. Draft takeovers follow the same
+[requirements](#draft-claim-requirements) as initial claims.
 
 Check the workflow state, active claims, holds and pending actions first.
 For previously claimed work, confirm release or expiry with the full
@@ -377,7 +398,10 @@ hourly cloud scheduler. Both must be running the same protocol version.
 > verify the current Lifecycle-Owner header, matching feedback, exact PR
 > state and head. Also inspect `list_pr_jobs` for incomplete existing jobs,
 > including now non-draft PRs or closed reports, and reconcile their stored
-> revision without repeating a write. Claim draft_build on the live draft,
+> revision without repeating a write. For draft_build, register the actual
+> worker environment and verify effective build with repository access,
+> workspace write and Docker access. Refresh presence every minute.
+> Claim draft_build on the live draft,
 > test and push, reserve mark_ready, verify GitHub and finish the action,
 > then complete the claim without waiting for CI. For any open Ready or Draft PR
 > in change_requested, claim
@@ -493,7 +517,7 @@ In shadow mode an independent reviewer claims `pr_review` only after
 the ready PR is mergeable and every selected check passes on its head.
 Finish the review before CI claims `pr_merge` for that approved revision.
 
-In `shadow_only` mode, an `APPROVED` or `CHANGES_REQUESTED` GitHub review on the exact current head from an eligible human maintainer is also an accepted code review verdict, alongside the registered App verdict (feedback #407). Eligibility uses the same trusted-approver source as `tools/maintainer_approvers.mjs` (`tools/maintainer-approvers.json`). The reviewer must be independent of the verified author, the Lifecycle-Owner and all Build or repair executors. If either source requests changes on that head, changes win. Dismissed and stale reviews do not count, and plain comments neither count nor cancel a verdict. CI Agent may merge or send the pull request back on that verdict, with every other gate unchanged: exact-head CI must be green, `main` must be green, required protected-file approvals still apply, and CI never merges a pull request owned by its own principal. Agents still never submit `APPROVED` or `CHANGES_REQUESTED` reviews through a human account. `distributed_enforced` behavior is unchanged: only the independent exact-head MCP verdict is authoritative there. `tools/review_verdict.mjs` implements this in `shadowReviewVerdict`.
+In `shadow_only` mode, an `APPROVED` or `CHANGES_REQUESTED` GitHub review on the exact current head from an eligible human maintainer is also an accepted code review verdict, alongside the registered App verdict (feedback #407). Eligibility uses the same trusted-approver source as `tools/maintainer_approvers.mjs` (`tools/maintainer-approvers.json`). The reviewer must be independent of the verified author, the Lifecycle-Owner and all Build or repair executors. If either source requests changes on that head, changes win. Dismissed and stale reviews do not count, and plain comments neither count nor cancel a verdict. CI Agent may merge or send the pull request back on that verdict, with every other gate unchanged: exact-head CI must be green, `main` must be green, required protected-file approvals still apply, and contributors never merge their own pull request. Agents still never submit `APPROVED` or `CHANGES_REQUESTED` reviews through a human account. `distributed_enforced` behavior is unchanged: only the independent exact-head MCP verdict is authoritative there. `tools/review_verdict.mjs` implements this in `shadowReviewVerdict`.
 
 
 For the authoritative review only in `shadow_only`, the reviewer claims the job with `claim_pr_job` and `job_type: "pr_review"`
@@ -554,7 +578,7 @@ or mark Feedback fixed without GitHub-confirmed merge evidence. When policy
 is rolled back, reconcile an in-flight write rather than replay it. An
 unresolved merge reservation blocks conflicting legacy claims even after
 expiry or rollback. After expiry and the three-minute cooldown, an
-independent authorized CI worker recovers with `reconcile_distributed_merge`
+authorized CI worker recovers with `reconcile_distributed_merge`
 using a fresh invocation, the expired reservation generation and live GitHub
 read-back. Never replay an uncertain merge.
 A shadow verdict, revoked/dismissed reviewer, stale head, missing evidence,
@@ -562,7 +586,7 @@ red main, missing required human approval or paused CI blocks this path.
 Apply the [protected-file approval policy](ci.md). Where it requires
 human approval, the approver must be an eligible maintainer principal
 distinct from both the verified PR author and Lifecycle-Owner on the
-current head. CI must
-remain independent of the author and owner at merge. Ordinary stage 4 and
+current head. Maintainers
+may merge their own PR; contributors may not. Ordinary stage 4 and
 6 claims remain required; never invent a legacy
 review claim to represent a distributed verdict.
