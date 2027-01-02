@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan up to three exhaustive pytest file shards; combine their exact-run reports."""
+"""Plan up to four exhaustive pytest file shards; combine their exact-run reports."""
 import argparse
 import json
 import math
@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
-MAX_SHARDS = 3
+MAX_SHARDS = 4
 ROOT = Path(__file__).resolve().parents[1]
 TEST_PATH = re.compile(r"backend/(?:[A-Za-z0-9_-]+/)*(?:test_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+_test)\.py\Z")
 CACHE_TESTS = ("backend/tests/test_cache_headers.py", "backend/tests/test_static_assets.py")
