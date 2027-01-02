@@ -795,6 +795,7 @@ def waiting_messages(identity: Identity, actor: str) -> dict:
                 items.append({"kind": kind, "request_id": row["request_id"], "pr_number": row["pr_number"],
                               "subject": row["title"], "environment": agent["environment"],
                               "sent_at": row["updated_at"], "read_with": "get_agent_request"})
+        from app.bot_collaboration import REQUEST_TTL
         from app.contributors import is_mcp_owner
         maintainer = is_mcp_owner(identity, connection=connection)
         for row in connection.execute("""
@@ -812,9 +813,9 @@ def waiting_messages(identity: Identity, actor: str) -> dict:
         if maintainer:
             for row in connection.execute("""
                 SELECT request_id, pr_number, topic, created_at FROM bot_collaboration_requests
-                WHERE response IS NULL AND NOT (requester_id = %s AND actor = %s)
+                WHERE response IS NULL AND created_at > %s AND NOT (requester_id = %s AND actor = %s)
                   AND (lease_expires_at IS NULL OR lease_expires_at <= %s)
-            """, (*me, now)).fetchall():
+            """, (now - REQUEST_TTL, *me, now)).fetchall():
                 items.append({"kind": "maintainer_question", "request_id": row["request_id"],
                               "pr_number": row["pr_number"], "subject": row["topic"],
                               "sent_at": _iso(row["created_at"]), "read_with": "list_maintainer_inbox"})

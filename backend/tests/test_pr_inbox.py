@@ -587,10 +587,6 @@ def test_pr_inbox_nudge_recipient_summary_and_historical_badge(inbox_db):
         "invocation_id": "nudge-handler", "generation": claimed["generation"],
     }
     _age_nudge_message(handler_args["message_id"])
-    with pytest.raises(pr_inbox.PrInboxError, match="recipient agent is not live"):
-        pr_inbox.dispatch("ping_pr_inbox_thread", handler_args, identity)
-    with get_connection() as conn:
-        conn.execute("UPDATE agent_work_agents SET actor = 'chatgpt' WHERE actor = 'listener'")
     # Backdate all earlier messages more, preserving latest chronological order.
     with get_connection() as conn:
         conn.execute("""
@@ -602,6 +598,10 @@ def test_pr_inbox_nudge_recipient_summary_and_historical_badge(inbox_db):
             UPDATE pr_inbox_threads SET lease_expires_at = clock_timestamp() + interval '5 minutes'
             WHERE thread_id = %s
         """, (args["thread_id"],))
+    with pytest.raises(pr_inbox.PrInboxError, match="recipient agent is not live"):
+        pr_inbox.dispatch("ping_pr_inbox_thread", handler_args, identity)
+    with get_connection() as conn:
+        conn.execute("UPDATE agent_work_agents SET actor = 'chatgpt' WHERE actor = 'listener'")
     with pytest.raises(pr_inbox.PrInboxError, match="matching"):
         pr_inbox.dispatch("ping_pr_inbox_thread", {**handler_args, "generation": claimed["generation"] + 1}, identity)
     with pytest.raises(pr_inbox.PrInboxError, match="sender"):
